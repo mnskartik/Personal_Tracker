@@ -1,7 +1,7 @@
 {
-  "name": "GymTrack",
-  "short_name": "GymTrack",
-  "description": "Offline gym, PR, calorie, water and days tracker",
+  "name": "DayTrack",
+  "short_name": "DayTrack",
+  "description": "Offline gym and daily life tracker",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

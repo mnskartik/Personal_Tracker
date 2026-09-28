@@ -1,30 +1,40 @@
-/* GymTrack — offline personal gym, food, water and PR tracker.
+/* DayTrack — offline personal tracker with two sections:
+   GYM   : progress (workouts), calories, water, sleep, PRs, training days
+   DAILY : day rating (mood / productivity / summary), day log, notes, reminders, history
    Everything is stored on the device in IndexedDB. No server, no accounts. */
 
 'use strict';
 
 /* ---------- Database ---------- */
-const DB_NAME = 'gymtrack';
-const DB_VER = 1;
-const STORES = ['workouts', 'meals', 'foods', 'water', 'days', 'settings'];
+const DB_NAME = 'gymtrack';           // kept from v1 so existing data carries over
+const DB_VER = 2;
+const STORES = ['workouts', 'meals', 'foods', 'water', 'days', 'settings', 'sleep', 'daily', 'notes', 'reminders'];
 let dbPromise;
 
 function openDB() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const r = indexedDB.open(DB_NAME, DB_VER);
-    r.onupgradeneeded = () => {
+    r.onupgradeneeded = (ev) => {
       const d = r.result;
-      // one record = one exercise on one date, with its sets
-      const w = d.createObjectStore('workouts', { keyPath: 'id', autoIncrement: true });
-      w.createIndex('date', 'date');
-      w.createIndex('exercise', 'exercise');
-      const m = d.createObjectStore('meals', { keyPath: 'id', autoIncrement: true });
-      m.createIndex('date', 'date');
-      d.createObjectStore('foods', { keyPath: 'id', autoIncrement: true }); // saved foods
-      d.createObjectStore('water', { keyPath: 'date' });                      // {date, ml}
-      d.createObjectStore('days', { keyPath: 'date' });                       // {date, status, note}
-      d.createObjectStore('settings', { keyPath: 'key' });                    // {key, value}
+      if (ev.oldVersion < 1) {
+        const w = d.createObjectStore('workouts', { keyPath: 'id', autoIncrement: true }); // {date, exercise, sets:[{w,r}]}
+        w.createIndex('date', 'date');
+        w.createIndex('exercise', 'exercise');
+        const m = d.createObjectStore('meals', { keyPath: 'id', autoIncrement: true });    // {date, name, kcal, protein}
+        m.createIndex('date', 'date');
+        d.createObjectStore('foods', { keyPath: 'id', autoIncrement: true });              // saved foods
+        d.createObjectStore('water', { keyPath: 'date' });                                 // {date, ml, log:[{t, ml}]}
+        d.createObjectStore('days', { keyPath: 'date' });                                  // {date, status}
+        d.createObjectStore('settings', { keyPath: 'key' });                               // {key, value}
+      }
+      if (ev.oldVersion < 2) {
+        d.createObjectStore('sleep', { keyPath: 'date' });                                 // {date, bed, wake, mins, quality}
+        d.createObjectStore('daily', { keyPath: 'date' });                                 // {date, mood, productivity, summary}
+        const n = d.createObjectStore('notes', { keyPath: 'id', autoIncrement: true });    // {date, text, t}
+        n.createIndex('date', 'date');
+        d.createObjectStore('reminders', { keyPath: 'id', autoIncrement: true });          // {title, time, repeat, date, done:[], notified}
+      }
     };
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
@@ -48,11 +58,21 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const iso = (d) => { const z = new Date(d.getTime() - d.getTimezoneOffset() * 60000); return z.toISOString().slice(0, 10); };
 const todayISO = () => iso(new Date());
 const addDays = (s, n) => { const d = new Date(s + 'T00:00:00'); d.setDate(d.getDate() + n); return iso(d); };
+const lastDays = (n, end) => Array.from({ length: n }, (_, i) => addDays(end, i - n + 1));
 const fmtDate = (s, opts = { weekday: 'short', day: 'numeric', month: 'short' }) => new Date(s + 'T00:00:00').toLocaleDateString(undefined, opts);
+const fmtHM = (hm) => { const [h, m] = hm.split(':').map(Number); return new Date(2000, 0, 1, h, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
+const fmtTs = (t) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const nowHM = () => new Date().toTimeString().slice(0, 5);
+const toMin = (hm) => { const [h, m] = hm.split(':').map(Number); return h * 60 + m; };
+const dur = (mins) => `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, '0')}m`;
 const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
 const round1 = (n) => Math.round(n * 10) / 10;
 const e1rm = (w, r) => (r <= 1 ? w : w * (1 + r / 30)); // Epley estimate
 const pct = (a, b) => (b > 0 ? Math.min(100, (a / b) * 100) : 0);
+const pref = {
+  get(k, dflt) { try { return localStorage.getItem('dt.' + k) ?? dflt; } catch { return dflt; } },
+  set(k, v) { try { localStorage.setItem('dt.' + k, v); } catch {} },
+};
 
 let toastTimer;
 function toast(msg, gold = false) {
@@ -60,27 +80,63 @@ function toast(msg, gold = false) {
   t.textContent = msg;
   t.className = 'show' + (gold ? ' gold' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = ''), gold ? 2600 : 1600);
+  toastTimer = setTimeout(() => (t.className = ''), gold ? 2600 : 1800);
 }
 
-/* ---------- Settings ---------- */
-const DEFAULTS = { kcal: 2200, protein: 140, water: 3000, glass: 250, unit: 'kg' };
+/* ---------- Settings / targets ---------- */
+const DEFAULTS = { kcal: 2200, protein: 140, water: 3000, glass: 250, unit: 'kg', sleepHours: 8 };
 let settings = { ...DEFAULTS };
 async function loadSettings() {
-  const rows = await db.all('settings');
-  for (const r of rows) settings[r.key] = r.value;
+  settings = { ...DEFAULTS };
+  for (const r of await db.all('settings')) settings[r.key] = r.value;
 }
 async function saveSetting(key, value) { settings[key] = value; await db.put('settings', { key, value }); }
 
-/* ---------- App state ---------- */
-const state = { tab: 'today', date: todayISO(), calMonth: todayISO().slice(0, 7), prExercise: null };
-const TITLES = { today: 'Today', workout: 'Workout', food: 'Food', prs: 'PRs', days: 'Days', settings: 'Settings' };
+/* ---------- App state & navigation ---------- */
+const TABS = {
+  gym: [['progress', 'Progress', '▲'], ['food', 'Calories', '◆'], ['water', 'Water', '◍'], ['sleep', 'Sleep', '☾'], ['prs', 'PRs', '★'], ['days', 'Days', '▦']],
+  daily: [['today', 'Today', '●'], ['notes', 'Notes', '✎'], ['reminders', 'Reminders', '◷'], ['history', 'History', '▤']],
+};
+const TITLES = {
+  gym: { progress: 'Gym progress', food: 'Calories', water: 'Water', sleep: 'Sleep', prs: 'Personal records', days: 'Gym days' },
+  daily: { today: 'My day', notes: 'Notes', reminders: 'Reminders', history: 'History' },
+};
+const state = {
+  section: pref.get('section', 'daily') === 'gym' ? 'gym' : 'daily',
+  tab: { gym: 'progress', daily: 'today' },
+  settings: false,
+  date: todayISO(),
+  calMonth: todayISO().slice(0, 7),
+  prExercise: null,
+};
 
 async function render() {
-  $('#title').textContent = TITLES[state.tab];
-  document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === state.tab));
-  const views = { today: viewToday, workout: viewWorkout, food: viewFood, prs: viewPRs, days: viewDays, settings: viewSettings };
-  $('#view').innerHTML = await views[state.tab]();
+  const sec = state.section;
+  document.querySelectorAll('[data-section]').forEach((b) => {
+    const on = !state.settings && b.dataset.section === sec;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', on);
+  });
+  const tabs = TABS[sec];
+  const nav = $('#tabs');
+  nav.style.gridTemplateColumns = `repeat(${tabs.length}, 1fr)`;
+  nav.innerHTML = tabs.map(([k, label, ic]) =>
+    `<button data-tab="${k}" class="${!state.settings && state.tab[sec] === k ? 'on' : ''}"><span>${ic}</span>${label}</button>`).join('');
+  const views = {
+    gym: { progress: viewProgress, food: viewFood, water: viewWater, sleep: viewSleep, prs: viewPRs, days: viewDays },
+    daily: { today: viewDailyToday, notes: viewNotes, reminders: viewReminders, history: viewHistory },
+  };
+  const title = state.settings ? 'Settings' : TITLES[sec][state.tab[sec]];
+  const html = await (state.settings ? viewSettings() : views[sec][state.tab[sec]]());
+  $('#view').innerHTML = `<h1 class="vh">${esc(title)}</h1>` + html;
+}
+
+function go(section, tab) {
+  state.section = section;
+  if (tab) state.tab[section] = tab;
+  state.settings = false;
+  pref.set('section', section);
+  window.scrollTo(0, 0);
 }
 
 function dateBar() {
@@ -94,197 +150,30 @@ function dateBar() {
   </div>`;
 }
 
-/* ---------- Data queries ---------- */
-async function dayTotals(date) {
-  const meals = await db.byIndex('meals', 'date', date);
-  return meals.reduce((t, m) => ({ kcal: t.kcal + num(m.kcal), protein: t.protein + num(m.protein) }), { kcal: 0, protein: 0 });
-}
-async function waterFor(date) { return (await db.get('water', date))?.ml || 0; }
+const pills = (name, val, n = 10, cls = '') =>
+  `<div class="pills ${cls}" role="radiogroup">${Array.from({ length: n }, (_, i) => i + 1).map((v) =>
+    `<label><input type="radio" name="${name}" value="${v}" ${Number(val) === v ? 'checked' : ''}><span>${v}</span></label>`).join('')}</div>`;
 
-// Best lift per exercise across all history (optionally excluding one record id)
-async function bestByExercise(excludeId) {
-  const best = {};
-  for (const w of await db.all('workouts')) {
-    if (w.id === excludeId) continue;
-    for (const s of w.sets) {
-      const b = (best[w.exercise] ||= { weight: 0, reps: 0, e1rm: 0, date: w.date, e1Date: w.date });
-      if (s.w > b.weight || (s.w === b.weight && s.r > b.reps)) Object.assign(b, { weight: s.w, reps: s.r, date: w.date });
-      const e = e1rm(s.w, s.r);
-      if (e > b.e1rm) Object.assign(b, { e1rm: e, e1Date: w.date });
-    }
-  }
-  return best;
-}
-
-async function trainedDates() {
-  const set = new Map(); // date -> 'train' | 'rest'
-  for (const d of await db.all('days')) if (d.status) set.set(d.date, d.status);
-  for (const w of await db.all('workouts')) if (!set.has(w.date)) set.set(w.date, 'train');
-  return set;
-}
-
-/* ---------- Views ---------- */
-async function viewToday() {
-  const d = state.date;
-  const [tot, ml, day, workouts] = await Promise.all([dayTotals(d), waterFor(d), db.get('days', d), db.byIndex('workouts', 'date', d)]);
-  const status = day?.status || (workouts.length ? 'train' : '');
-  const sets = workouts.reduce((n, w) => n + w.sets.length, 0);
-  const volume = workouts.reduce((v, w) => v + w.sets.reduce((a, s) => a + s.w * s.r, 0), 0);
-  const kcalOver = tot.kcal > settings.kcal;
-
-  return dateBar() + `
-  <section class="card">
-    <h2>WATER</h2>
-    <div class="row between"><span class="big">${(ml / 1000).toFixed(2)} L</span><span class="muted">of ${(settings.water / 1000).toFixed(1)} L</span></div>
-    <div class="bar water"><i style="width:${pct(ml, settings.water)}%"></i></div>
-    <div class="row" style="margin-top:10px">
-      <button class="btn water grow" data-act="water" data-ml="${settings.glass}">+ ${settings.glass} ml</button>
-      <button class="btn water grow" data-act="water" data-ml="500">+ 500 ml</button>
-      <button class="btn sm" data-act="water" data-ml="-${settings.glass}" aria-label="Undo a glass">−</button>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>CALORIES</h2>
-    <div class="row between"><span class="big">${Math.round(tot.kcal)}</span><span class="muted">of ${settings.kcal} kcal</span></div>
-    <div class="bar ${kcalOver ? 'over' : ''}"><i style="width:${pct(tot.kcal, settings.kcal)}%"></i></div>
-    <div class="row between small"><span class="muted">Protein ${Math.round(tot.protein)} / ${settings.protein} g</span>
-      <button class="btn sm" data-tab="food">Log food</button></div>
-  </section>
-
-  <section class="card">
-    <h2>WORKOUT</h2>
-    ${workouts.length
-      ? `<div class="small">${workouts.length} exercise${workouts.length > 1 ? 's' : ''} · ${sets} sets · ${Math.round(volume).toLocaleString()} ${settings.unit} volume</div>
-         <div class="small muted" style="margin:4px 0 10px">${workouts.map((w) => esc(w.exercise)).join(', ')}</div>`
-      : `<p class="muted small" style="margin:0 0 10px">Nothing logged yet.</p>`}
-    <button class="btn primary" data-tab="workout">${workouts.length ? 'Open workout' : 'Start workout'}</button>
-  </section>
-
-  <section class="card">
-    <h2>DAY</h2>
-    <div class="row">
-      <button class="btn grow ${status === 'train' ? 'on' : ''}" data-act="dayStatus" data-s="train">Trained</button>
-      <button class="btn grow ${status === 'rest' ? 'on' : ''}" data-act="dayStatus" data-s="rest">Rest day</button>
-    </div>
-    <label class="f" style="margin:10px 0 0">Note
-      <input data-act-change="dayNote" value="${esc(day?.note || '')}" placeholder="Energy, sleep, soreness…">
-    </label>
-  </section>`;
-}
-
-async function viewWorkout() {
-  const workouts = await db.byIndex('workouts', 'date', state.date);
-  const best = await bestByExercise();
-  const exercises = [...new Set((await db.all('workouts')).map((w) => w.exercise))].sort();
-  const u = settings.unit;
-
-  const list = workouts.map((w) => {
-    const b = best[w.exercise];
-    let prShown = false;
-    return `<section class="card">
-      <div class="ex-title"><span>${esc(w.exercise)}</span>
-        <button class="btn sm" data-act="refill" data-ex="${esc(w.exercise)}" data-w="${w.sets.at(-1)?.w ?? ''}" data-r="${w.sets.at(-1)?.r ?? ''}">+ set</button></div>
-      ${w.sets.map((s, i) => {
-        const isPR = !prShown && b && s.w === b.weight && s.r === b.reps && w.date === b.date;
-        if (isPR) prShown = true;
-        return `<div class="set"><span class="muted small">Set ${i + 1}</span>
-          <span>${s.w} ${u} × ${s.r}${isPR ? '<span class="pr-badge">PR</span>' : ''}</span>
-          <button class="x" data-act="delSet" data-id="${w.id}" data-i="${i}" aria-label="Delete set">×</button></div>`;
-      }).join('')}
-    </section>`;
+/* ---------- Charts (inline SVG) ---------- */
+function barChart(points, goal, cls, fmt = (v) => Math.round(v)) {
+  const W = 320, H = 150, P = { l: 6, r: 6, t: 16, b: 20 };
+  const max = (Math.max(goal || 0, ...points.map((p) => p.y)) * 1.15) || 1;
+  const bw = (W - P.l - P.r) / points.length;
+  const y = (v) => P.t + (1 - v / max) * (H - P.t - P.b);
+  const bars = points.map((p, i) => {
+    const x = P.l + i * bw;
+    const h = Math.max(0, H - P.b - y(p.y));
+    return `${p.y > 0 ? `<rect class="${cls}" x="${(x + bw * 0.18).toFixed(1)}" y="${y(p.y).toFixed(1)}" width="${(bw * 0.64).toFixed(1)}" height="${h.toFixed(1)}" rx="3"/>
+      <text x="${(x + bw / 2).toFixed(1)}" y="${(y(p.y) - 4).toFixed(1)}" text-anchor="middle">${esc(fmt(p.y))}</text>` : ''}
+      <text x="${(x + bw / 2).toFixed(1)}" y="${H - 5}" text-anchor="middle" class="${p.x === state.date ? 'sel' : ''}">${esc(fmtDate(p.x, { weekday: 'narrow' }))}</text>`;
   }).join('');
-
-  return dateBar() + `
-  <form class="card" data-form="addSet" autocomplete="off">
-    <h2>ADD SET</h2>
-    <label class="f">Exercise
-      <input name="exercise" list="exList" required placeholder="e.g. Bench Press" value="${esc(state.lastExercise || '')}">
-    </label>
-    <datalist id="exList">${exercises.map((e) => `<option value="${esc(e)}">`).join('')}</datalist>
-    <div class="grid3">
-      <label class="f">Weight (${u})<input name="w" type="number" inputmode="decimal" step="any" min="0" required value="${esc(state.lastW ?? '')}"></label>
-      <label class="f">Reps<input name="r" type="number" inputmode="numeric" min="1" step="1" required value="${esc(state.lastR ?? '')}"></label>
-      <label class="f">× Sets<input name="n" type="number" inputmode="numeric" min="1" max="20" step="1" value="1"></label>
-    </div>
-    <button class="btn primary" style="width:100%">Add</button>
-  </form>
-  ${list || '<p class="empty">No exercises logged for this day.</p>'}`;
+  const goalLine = goal ? `<line class="goal" x1="${P.l}" x2="${W - P.r}" y1="${y(goal).toFixed(1)}" y2="${y(goal).toFixed(1)}"/>` : '';
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Last 7 days">
+    <line class="axis" x1="${P.l}" y1="${H - P.b}" x2="${W - P.r}" y2="${H - P.b}"/>${goalLine}${bars}</svg>
+    ${goal ? '<p class="small muted" style="margin:4px 0 0">Dashed line = your target</p>' : ''}`;
 }
 
-async function viewFood() {
-  const [meals, foods, tot] = await Promise.all([db.byIndex('meals', 'date', state.date), db.all('foods'), dayTotals(state.date)]);
-  foods.sort((a, b) => a.name.localeCompare(b.name));
-  return dateBar() + `
-  <section class="card">
-    <div class="row between"><span class="big">${Math.round(tot.kcal)} <span class="small muted">/ ${settings.kcal} kcal</span></span>
-      <span class="muted">${Math.round(tot.protein)} / ${settings.protein} g protein</span></div>
-    <div class="bar ${tot.kcal > settings.kcal ? 'over' : ''}"><i style="width:${pct(tot.kcal, settings.kcal)}%"></i></div>
-    <div class="small muted">${settings.kcal - Math.round(tot.kcal) >= 0 ? `${settings.kcal - Math.round(tot.kcal)} kcal left` : `${Math.round(tot.kcal) - settings.kcal} kcal over`}</div>
-  </section>
-
-  ${foods.length ? `<section class="card"><h2>MY FOODS · TAP TO ADD</h2><div class="chips">
-    ${foods.map((f) => `<button class="chip" data-act="addFood" data-id="${f.id}">${esc(f.name)} <span class="muted small">${f.kcal}</span></button>`).join('')}
-  </div><p class="small muted" style="margin:8px 0 0">Long list? Remove foods in Settings.</p></section>` : ''}
-
-  <form class="card" data-form="addMeal" autocomplete="off">
-    <h2>ADD FOOD</h2>
-    <label class="f">Name<input name="name" required placeholder="e.g. 4 rotis + dal"></label>
-    <div class="grid2">
-      <label class="f">Calories<input name="kcal" type="number" inputmode="decimal" min="0" step="any" required></label>
-      <label class="f">Protein (g)<input name="protein" type="number" inputmode="decimal" min="0" step="any"></label>
-    </div>
-    <label class="row small muted" style="margin:0 0 10px"><input type="checkbox" name="save" style="width:auto"> Save to My Foods</label>
-    <button class="btn primary" style="width:100%">Add</button>
-  </form>
-
-  <section class="card"><h2>LOGGED</h2>
-    ${meals.length ? `<ul class="list">${meals.map((m) => `<li><span class="grow">${esc(m.name)}</span>
-      <span class="small muted">${Math.round(m.kcal)} kcal${m.protein ? ` · ${round1(m.protein)} g` : ''}</span>
-      <button class="x" data-act="delMeal" data-id="${m.id}" aria-label="Delete">×</button></li>`).join('')}</ul>`
-      : '<p class="empty">Nothing logged.</p>'}
-  </section>`;
-}
-
-async function viewPRs() {
-  const best = await bestByExercise();
-  const names = Object.keys(best).sort();
-  const u = settings.unit;
-  if (!names.length) return '<p class="empty">Log a workout and your personal records show up here automatically.</p>';
-
-  if (state.prExercise && best[state.prExercise]) {
-    const ex = state.prExercise;
-    const records = (await db.byIndex('workouts', 'exercise', ex)).sort((a, b) => a.date.localeCompare(b.date));
-    const sessions = records.map((w) => ({
-      date: w.date,
-      top: w.sets.reduce((m, s) => (s.w > m.w || (s.w === m.w && s.r > m.r) ? s : m), { w: 0, r: 0 }),
-      e1: Math.max(...w.sets.map((s) => e1rm(s.w, s.r))),
-    }));
-    const b = best[ex];
-    return `<button class="btn sm" data-act="prBack" style="margin-bottom:12px">‹ All PRs</button>
-      <section class="card"><h2>${esc(ex.toUpperCase())}</h2>
-        <div class="stats">
-          <div class="stat"><b>${b.weight} ${u}</b><span>Heaviest × ${b.reps} · ${esc(fmtDate(b.date))}</span></div>
-          <div class="stat"><b>${round1(b.e1rm)} ${u}</b><span>Est. 1-rep max · ${esc(fmtDate(b.e1Date))}</span></div>
-        </div>
-      </section>
-      <section class="card"><h2>EST. 1RM OVER TIME</h2>${chart(sessions.map((s) => ({ x: s.date, y: s.e1 })), u)}</section>
-      <section class="card"><h2>SESSIONS</h2><ul class="list">
-        ${sessions.slice().reverse().map((s) => `<li><span class="grow">${esc(fmtDate(s.date))}</span>
-          <span class="small">${s.top.w} ${u} × ${s.top.r}</span><span class="small muted">~${round1(s.e1)}</span></li>`).join('')}
-      </ul></section>`;
-  }
-
-  return `<section class="card"><ul class="list">
-    ${names.map((n) => `<li data-act="prOpen" data-ex="${esc(n)}" style="cursor:pointer">
-      <span class="grow"><b>${esc(n)}</b><br><span class="small muted">${esc(fmtDate(best[n].date))}</span></span>
-      <span class="center"><b>${best[n].weight} ${u}</b> × ${best[n].reps}<br><span class="small muted">1RM ~${round1(best[n].e1rm)}</span></span>
-      <span class="muted">›</span></li>`).join('')}
-  </ul></section>
-  <p class="small muted center">Est. 1RM uses the Epley formula. Tap an exercise for its history.</p>`;
-}
-
-function chart(points, unit) {
+function lineChart(points, unit) {
   if (points.length < 2) return '<p class="empty">Log this exercise on at least two days to see a trend.</p>';
   const W = 320, H = 150, P = { l: 36, r: 10, t: 10, b: 22 };
   const ys = points.map((p) => p.y);
@@ -306,6 +195,280 @@ function chart(points, unit) {
   </svg>`;
 }
 
+// Mood + productivity (0–10) over a range of days
+function scoreChart(days, rows) {
+  const W = 320, H = 160, P = { l: 22, r: 8, t: 10, b: 22 };
+  const x = (i) => P.l + (i / (days.length - 1)) * (W - P.l - P.r);
+  const y = (v) => P.t + (1 - v / 10) * (H - P.t - P.b);
+  const grid = [0, 5, 10].map((v) => `<line class="axis" x1="${P.l}" x2="${W - P.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${P.l - 5}" y="${y(v) + 4}" text-anchor="end">${v}</text>`).join('');
+  const series = [['mood', 'mood'], ['productivity', 'prod']].map(([key, cls]) => {
+    const pts = days.map((d, i) => (rows.get(d)?.[key] ? [x(i), y(rows.get(d)[key])] : null)).filter(Boolean);
+    return `<polyline class="ln ${cls}" points="${pts.map((p) => p.map((n) => n.toFixed(1)).join(',')).join(' ')}"/>` +
+      pts.map((p) => `<circle class="pt ${cls}" cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3"/>`).join('');
+  }).join('');
+  const short = (s) => fmtDate(s, { day: 'numeric', month: 'short' });
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Mood and productivity over time">${grid}${series}
+    <text x="${P.l}" y="${H - 5}">${esc(short(days[0]))}</text><text x="${W - P.r}" y="${H - 5}" text-anchor="end">${esc(short(days.at(-1)))}</text></svg>
+    <div class="legend"><span><i class="mood"></i>Mood</span><span><i class="prod"></i>Productivity</span></div>`;
+}
+
+/* ---------- Data queries ---------- */
+async function dayTotals(date) {
+  const meals = await db.byIndex('meals', 'date', date);
+  return meals.reduce((t, m) => ({ kcal: t.kcal + num(m.kcal), protein: t.protein + num(m.protein) }), { kcal: 0, protein: 0 });
+}
+async function waterRec(date) { return (await db.get('water', date)) || { date, ml: 0, log: [] }; }
+
+async function bestByExercise() {
+  const best = {};
+  for (const w of await db.all('workouts')) {
+    for (const s of w.sets) {
+      const b = (best[w.exercise] ||= { weight: 0, reps: 0, e1rm: 0, date: w.date, e1Date: w.date });
+      if (s.w > b.weight || (s.w === b.weight && s.r > b.reps)) Object.assign(b, { weight: s.w, reps: s.r, date: w.date });
+      const e = e1rm(s.w, s.r);
+      if (e > b.e1rm) Object.assign(b, { e1rm: e, e1Date: w.date });
+    }
+  }
+  return best;
+}
+
+async function trainedDates() {
+  const map = new Map(); // date -> 'train' | 'rest'
+  for (const d of await db.all('days')) if (d.status) map.set(d.date, d.status);
+  for (const w of await db.all('workouts')) if (!map.has(w.date)) map.set(w.date, 'train');
+  return map;
+}
+
+function remindersFor(all, date) {
+  const dow = new Date(date + 'T00:00:00').getDay();
+  return all.filter((r) => r.repeat === 'daily' || (r.repeat === 'weekdays' && dow >= 1 && dow <= 5) || (r.repeat === 'once' && r.date === date))
+    .sort((a, b) => a.time.localeCompare(b.time));
+}
+const repeatLabel = (r) => (r.repeat === 'daily' ? 'Every day' : r.repeat === 'weekdays' ? 'Mon–Fri' : `Once · ${fmtDate(r.date)}`);
+
+/* =====================  GYM VIEWS  ===================== */
+async function viewProgress() {
+  const d = state.date;
+  const [workouts, tot, wr, sl, day, best, all] = await Promise.all([
+    db.byIndex('workouts', 'date', d), dayTotals(d), waterRec(d), db.get('sleep', d), db.get('days', d), bestByExercise(), db.all('workouts')]);
+  const exercises = [...new Set(all.map((w) => w.exercise))].sort();
+  const status = day?.status || (workouts.length ? 'train' : '');
+  const sets = workouts.reduce((n, w) => n + w.sets.length, 0);
+  const volume = workouts.reduce((v, w) => v + w.sets.reduce((a, s) => a + s.w * s.r, 0), 0);
+  const u = settings.unit;
+
+  const list = workouts.map((w) => {
+    const b = best[w.exercise];
+    let prShown = false;
+    return `<section class="card">
+      <div class="ex-title"><span>${esc(w.exercise)}</span>
+        <button class="btn sm" data-act="refill" data-ex="${esc(w.exercise)}" data-w="${w.sets.at(-1)?.w ?? ''}" data-r="${w.sets.at(-1)?.r ?? ''}">+ set</button></div>
+      ${w.sets.map((s, i) => {
+        const isPR = !prShown && b && s.w === b.weight && s.r === b.reps && w.date === b.date;
+        if (isPR) prShown = true;
+        return `<div class="set"><span class="muted small">Set ${i + 1}</span>
+          <span>${s.w} ${u} × ${s.r}${isPR ? '<span class="pr-badge">PR</span>' : ''}</span>
+          <button class="x" data-act="delSet" data-id="${w.id}" data-i="${i}" aria-label="Delete set">×</button></div>`;
+      }).join('')}
+    </section>`;
+  }).join('');
+
+  return dateBar() + `
+  <section class="mini">
+    <button class="stat" data-go="gym:food"><b>${Math.round(tot.kcal)}</b><span>of ${settings.kcal} kcal</span></button>
+    <button class="stat" data-go="gym:water"><b>${(wr.ml / 1000).toFixed(2)} L</b><span>of ${(settings.water / 1000).toFixed(1)} L water</span></button>
+    <button class="stat" data-go="gym:sleep"><b>${sl ? dur(sl.mins) : '—'}</b><span>sleep (target ${settings.sleepHours}h)</span></button>
+    <div class="stat"><b>${sets} set${sets === 1 ? '' : 's'}</b><span>${Math.round(volume).toLocaleString()} ${u} volume</span></div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <button class="btn grow ${status === 'train' ? 'on' : ''}" data-act="dayStatus" data-s="train">Trained</button>
+      <button class="btn grow ${status === 'rest' ? 'on' : ''}" data-act="dayStatus" data-s="rest">Rest day</button>
+    </div>
+  </section>
+
+  <form class="card" data-form="addSet" autocomplete="off">
+    <h2>ADD SET</h2>
+    <label class="f">Exercise
+      <input name="exercise" list="exList" required placeholder="e.g. Bench Press" value="${esc(state.lastExercise || '')}">
+    </label>
+    <datalist id="exList">${exercises.map((e) => `<option value="${esc(e)}">`).join('')}</datalist>
+    <div class="grid3">
+      <label class="f">Weight (${u})<input name="w" type="number" inputmode="decimal" step="any" min="0" required value="${esc(state.lastW ?? '')}"></label>
+      <label class="f">Reps<input name="r" type="number" inputmode="numeric" min="1" step="1" required value="${esc(state.lastR ?? '')}"></label>
+      <label class="f">× Sets<input name="n" type="number" inputmode="numeric" min="1" max="20" step="1" value="1"></label>
+    </div>
+    <button class="btn primary" style="width:100%">Add</button>
+  </form>
+  ${list || '<p class="empty">No exercises logged for this day.</p>'}`;
+}
+
+async function viewFood() {
+  const [meals, foods, tot] = await Promise.all([db.byIndex('meals', 'date', state.date), db.all('foods'), dayTotals(state.date)]);
+  foods.sort((a, b) => a.name.localeCompare(b.name));
+  const week = await Promise.all(lastDays(7, state.date).map(async (d) => ({ x: d, y: (await dayTotals(d)).kcal })));
+  const left = settings.kcal - Math.round(tot.kcal);
+  return dateBar() + `
+  <section class="card">
+    <div class="row between"><span class="big">${Math.round(tot.kcal)} <span class="small muted">/ ${settings.kcal} kcal</span></span>
+      <span class="muted small">${Math.round(tot.protein)} / ${settings.protein} g protein</span></div>
+    <div class="bar ${tot.kcal > settings.kcal ? 'over' : ''}"><i style="width:${pct(tot.kcal, settings.kcal)}%"></i></div>
+    <div class="bar prot"><i style="width:${pct(tot.protein, settings.protein)}%"></i></div>
+    <div class="small muted">${left >= 0 ? `${left} kcal left` : `${-left} kcal over`} · protein bar below calories</div>
+    <details style="margin-top:10px"><summary>Edit calorie &amp; protein target</summary>
+      <form data-form="foodTargets" class="grid2" style="margin-top:8px">
+        <label class="f">Calories / day<input name="kcal" type="number" inputmode="numeric" min="0" value="${settings.kcal}"></label>
+        <label class="f">Protein g / day<input name="protein" type="number" inputmode="numeric" min="0" value="${settings.protein}"></label>
+        <button class="btn primary" style="grid-column:1/-1">Save target</button>
+      </form>
+    </details>
+  </section>
+
+  ${foods.length ? `<section class="card"><h2>MY FOODS · TAP TO ADD</h2><div class="chips">
+    ${foods.map((f) => `<button class="chip" data-act="addFood" data-id="${f.id}">${esc(f.name)} <span class="muted small">${f.kcal}</span></button>`).join('')}
+  </div></section>` : ''}
+
+  <form class="card" data-form="addMeal" autocomplete="off">
+    <h2>ADD FOOD</h2>
+    <label class="f">Name<input name="name" required placeholder="e.g. 4 rotis + dal"></label>
+    <div class="grid2">
+      <label class="f">Calories<input name="kcal" type="number" inputmode="decimal" min="0" step="any" required></label>
+      <label class="f">Protein (g)<input name="protein" type="number" inputmode="decimal" min="0" step="any"></label>
+    </div>
+    <label class="row small muted" style="margin:0 0 10px"><input type="checkbox" name="save"> Save to My Foods</label>
+    <button class="btn primary" style="width:100%">Add</button>
+  </form>
+
+  <section class="card"><h2>LOGGED</h2>
+    ${meals.length ? `<ul class="list">${meals.map((m) => `<li><span class="grow">${esc(m.name)}</span>
+      <span class="small muted">${Math.round(m.kcal)} kcal${m.protein ? ` · ${round1(m.protein)} g` : ''}</span>
+      <button class="x" data-act="delMeal" data-id="${m.id}" aria-label="Delete">×</button></li>`).join('')}</ul>`
+      : '<p class="empty">Nothing logged.</p>'}
+  </section>
+  <section class="card"><h2>LAST 7 DAYS · KCAL</h2>${barChart(week, settings.kcal, 'b-accent')}</section>`;
+}
+
+async function viewWater() {
+  const wr = await waterRec(state.date);
+  const earlier = wr.ml - (wr.log || []).reduce((a, e) => a + e.ml, 0);
+  const week = await Promise.all(lastDays(7, state.date).map(async (d) => ({ x: d, y: (await waterRec(d)).ml / 1000 })));
+  const g = settings.glass;
+  return dateBar() + `
+  <section class="card">
+    <div class="row between"><span class="big">${(wr.ml / 1000).toFixed(2)} L</span><span class="muted">of ${(settings.water / 1000).toFixed(1)} L</span></div>
+    <div class="bar water"><i style="width:${pct(wr.ml, settings.water)}%"></i></div>
+    <div class="small muted">${wr.ml >= settings.water ? 'Target reached ✓' : `${settings.water - wr.ml} ml to go`}</div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn water grow" data-act="water" data-ml="${g}">+ ${g} ml</button>
+      <button class="btn water grow" data-act="water" data-ml="500">+ 500 ml</button>
+      <button class="btn water grow" data-act="water" data-ml="1000">+ 1 L</button>
+    </div>
+    <form data-form="waterCustom" class="row" style="margin-top:8px">
+      <input name="ml" type="number" inputmode="numeric" min="1" step="1" placeholder="Custom ml" required>
+      <button class="btn">Add</button>
+    </form>
+    <details style="margin-top:10px"><summary>Edit water target</summary>
+      <form data-form="waterTargets" class="grid2" style="margin-top:8px">
+        <label class="f">Target ml / day<input name="water" type="number" inputmode="numeric" min="250" step="50" value="${settings.water}"></label>
+        <label class="f">Glass size ml<input name="glass" type="number" inputmode="numeric" min="50" step="10" value="${g}"></label>
+        <button class="btn primary" style="grid-column:1/-1">Save target</button>
+      </form>
+    </details>
+  </section>
+
+  <section class="card"><h2>ENTRIES</h2>
+    ${wr.log?.length ? `<ul class="list">${wr.log.map((e, i) => `<li><span class="grow">${esc(fmtTs(e.t))}</span><span>${e.ml} ml</span>
+      <button class="x" data-act="waterDel" data-i="${i}" aria-label="Delete entry">×</button></li>`).reverse().join('')}
+      ${earlier > 0 ? `<li><span class="grow muted">Earlier (before entries were kept)</span><span>${earlier} ml</span></li>` : ''}</ul>`
+      : wr.ml ? `<p class="small muted">${wr.ml} ml logged (no individual entries).</p>` : '<p class="empty">No water logged yet.</p>'}
+  </section>
+  <section class="card"><h2>LAST 7 DAYS · LITRES</h2>${barChart(week, settings.water / 1000, 'b-water', (v) => v.toFixed(1))}</section>`;
+}
+
+async function viewSleep() {
+  const rec = await db.get('sleep', state.date);
+  const days = lastDays(7, state.date);
+  const recs = await Promise.all(days.map((d) => db.get('sleep', d)));
+  const week = days.map((d, i) => ({ x: d, y: (recs[i]?.mins || 0) / 60 }));
+  const logged = recs.filter(Boolean);
+  const avg = logged.length ? Math.round(logged.reduce((a, r) => a + r.mins, 0) / logged.length) : 0;
+  const target = settings.sleepHours * 60;
+  const diff = rec ? rec.mins - target : 0;
+  return dateBar() + `
+  <section class="card">
+    <h2>NIGHT BEFORE ${esc(fmtDate(state.date).toUpperCase())}</h2>
+    ${rec ? `<div class="row between"><span class="big">${dur(rec.mins)}</span>
+      <span class="muted small">${esc(fmtHM(rec.bed))} → ${esc(fmtHM(rec.wake))}${rec.quality ? ` · quality ${rec.quality}/5` : ''}</span></div>
+      <div class="bar sleep"><i style="width:${pct(rec.mins, target)}%"></i></div>
+      <div class="small muted">${diff >= 0 ? `Target met${diff ? ` (+${dur(diff)})` : ''} ✓` : `${dur(-diff)} under your ${settings.sleepHours}h target`}</div>`
+      : '<p class="muted small" style="margin:0">Not logged yet.</p>'}
+  </section>
+
+  <form class="card" data-form="sleep">
+    <h2>${rec ? 'UPDATE' : 'LOG'} SLEEP</h2>
+    <div class="grid2">
+      <label class="f">Went to bed<input name="bed" type="time" required value="${esc(rec?.bed || '23:00')}"></label>
+      <label class="f">Woke up<input name="wake" type="time" required value="${esc(rec?.wake || '07:00')}"></label>
+    </div>
+    <div class="f">Sleep quality (1 = poor, 5 = great)</div>
+    ${pills('quality', rec?.quality, 5, 'q5 sleep')}
+    <div class="row" style="margin-top:12px">
+      <button class="btn primary grow">Save</button>
+      ${rec ? '<button type="button" class="btn danger" data-act="delSleep">Delete</button>' : ''}
+    </div>
+  </form>
+
+  <section class="card"><h2>LAST 7 NIGHTS · HOURS</h2>
+    ${barChart(week, settings.sleepHours, 'b-sleep', (v) => v.toFixed(1))}
+    <p class="small" style="margin:8px 0 0">Average: <b>${logged.length ? dur(avg) : '—'}</b> <span class="muted">(${logged.length} night${logged.length === 1 ? '' : 's'} logged)</span></p>
+    <details style="margin-top:10px"><summary>Edit sleep target</summary>
+      <form data-form="sleepTarget" class="row" style="margin-top:8px">
+        <input name="sleepHours" type="number" inputmode="decimal" min="4" max="12" step="0.5" value="${settings.sleepHours}" aria-label="Target hours">
+        <button class="btn primary">Save</button>
+      </form>
+    </details>
+  </section>`;
+}
+
+async function viewPRs() {
+  const best = await bestByExercise();
+  const names = Object.keys(best).sort();
+  const u = settings.unit;
+  if (!names.length) return '<p class="empty">Log a workout in Progress and your personal records show up here automatically.</p>';
+
+  if (state.prExercise && best[state.prExercise]) {
+    const ex = state.prExercise;
+    const records = (await db.byIndex('workouts', 'exercise', ex)).sort((a, b) => a.date.localeCompare(b.date));
+    const sessions = records.map((w) => ({
+      date: w.date,
+      top: w.sets.reduce((m, s) => (s.w > m.w || (s.w === m.w && s.r > m.r) ? s : m), { w: 0, r: 0 }),
+      e1: Math.max(...w.sets.map((s) => e1rm(s.w, s.r))),
+    }));
+    const b = best[ex];
+    return `<button class="btn sm" data-act="prBack" style="margin-bottom:12px">‹ All PRs</button>
+      <section class="card"><h2>${esc(ex.toUpperCase())}</h2>
+        <div class="stats">
+          <div class="stat"><b>${b.weight} ${u}</b><span>Heaviest × ${b.reps} · ${esc(fmtDate(b.date))}</span></div>
+          <div class="stat"><b>${round1(b.e1rm)} ${u}</b><span>Est. 1-rep max · ${esc(fmtDate(b.e1Date))}</span></div>
+        </div>
+      </section>
+      <section class="card"><h2>EST. 1RM OVER TIME</h2>${lineChart(sessions.map((s) => ({ x: s.date, y: s.e1 })), u)}</section>
+      <section class="card"><h2>SESSIONS</h2><ul class="list">
+        ${sessions.slice().reverse().map((s) => `<li><span class="grow">${esc(fmtDate(s.date))}</span>
+          <span class="small">${s.top.w} ${u} × ${s.top.r}</span><span class="small muted">~${round1(s.e1)}</span></li>`).join('')}
+      </ul></section>`;
+  }
+
+  return `<section class="card"><ul class="list">
+    ${names.map((n) => `<li data-act="prOpen" data-ex="${esc(n)}" style="cursor:pointer">
+      <span class="grow"><b>${esc(n)}</b><br><span class="small muted">${esc(fmtDate(best[n].date))}</span></span>
+      <span class="center"><b>${best[n].weight} ${u}</b> × ${best[n].reps}<br><span class="small muted">1RM ~${round1(best[n].e1rm)}</span></span>
+      <span class="muted">›</span></li>`).join('')}
+  </ul></section>
+  <p class="small muted center">Est. 1RM uses the Epley formula. Tap an exercise for its history.</p>`;
+}
+
 async function viewDays() {
   const marks = await trainedDates();
   const [yy, mm] = state.calMonth.split('-').map(Number);
@@ -322,10 +485,9 @@ async function viewDays() {
     const s = marks.get(ds) || '';
     if (s === 'train') monthTrain++;
     if (s === 'rest') monthRest++;
-    cells += `<button class="${s} ${ds === tday ? 'today' : ''}" data-act="openDay" data-d="${ds}" ${ds > tday ? 'disabled style="opacity:.35"' : ''}>${d}</button>`;
+    cells += `<button class="${s} ${ds === tday ? 'today' : ''}" data-act="openGymDay" data-d="${ds}" ${ds > tday ? 'disabled style="opacity:.35"' : ''}>${d}</button>`;
   }
 
-  // streaks: consecutive logged days (train or marked rest). Today may still be empty.
   let cur = 0, day = marks.has(tday) ? tday : addDays(tday, -1);
   while (marks.has(day)) { cur++; day = addDays(day, -1); }
   const sorted = [...marks.keys()].sort();
@@ -353,22 +515,168 @@ async function viewDays() {
   </section>`;
 }
 
+/* =====================  DAILY VIEWS  ===================== */
+async function viewDailyToday() {
+  const d = state.date;
+  const [rate, notes, allRem, workouts, tot, wr, sl, gday] = await Promise.all([
+    db.get('daily', d), db.byIndex('notes', 'date', d), db.all('reminders'), db.byIndex('workouts', 'date', d),
+    dayTotals(d), waterRec(d), db.get('sleep', d), db.get('days', d)]);
+  const rems = remindersFor(allRem, d);
+  const doneN = rems.filter((r) => r.done?.includes(d)).length;
+  const isToday = d === todayISO();
+  const now = nowHM();
+  const sets = workouts.reduce((n, w) => n + w.sets.length, 0);
+  const gymLine = workouts.length ? `${workouts.map((w) => esc(w.exercise)).join(', ')} · ${sets} set${sets === 1 ? '' : 's'}`
+    : gday?.status === 'rest' ? 'Rest day' : '<span class="muted">Not logged</span>';
+
+  return dateBar() + `
+  <section class="card"><h2>DAY LOG</h2>
+    <ul class="list glance">
+      <li data-go="gym:sleep"><span>Sleep</span><span class="grow">${sl ? `${dur(sl.mins)}${sl.quality ? ` · quality ${sl.quality}/5` : ''}` : '<span class="muted">Not logged</span>'}</span><span class="muted">›</span></li>
+      <li data-go="gym:progress"><span>Gym</span><span class="grow">${gymLine}</span><span class="muted">›</span></li>
+      <li data-go="gym:food"><span>Calories</span><span class="grow">${Math.round(tot.kcal)} / ${settings.kcal} kcal · ${Math.round(tot.protein)} g protein</span><span class="muted">›</span></li>
+      <li data-go="gym:water"><span>Water</span><span class="grow">${(wr.ml / 1000).toFixed(2)} / ${(settings.water / 1000).toFixed(1)} L</span><span class="muted">›</span></li>
+      <li><span>Reminders</span><span class="grow">${rems.length ? `${doneN} of ${rems.length} done` : '<span class="muted">None</span>'}</span></li>
+      <li><span>Rating</span><span class="grow">${rate?.mood || rate?.productivity ? `Mood ${rate.mood ?? '–'}/10 · Productivity ${rate.productivity ?? '–'}/10` : '<span class="muted">Not rated</span>'}</span></li>
+    </ul>
+  </section>
+
+  <form class="card" data-form="rate">
+    <h2>RATE YOUR DAY</h2>
+    <div class="f">Mood</div>${pills('mood', rate?.mood, 10, 'mood')}
+    <div class="f" style="margin-top:12px">Productivity</div>${pills('productivity', rate?.productivity, 10, 'prod')}
+    <label class="f" style="margin-top:12px">Summary of the day
+      <textarea name="summary" rows="3" maxlength="600" placeholder="What went well, what didn't…">${esc(rate?.summary || '')}</textarea>
+    </label>
+    <button class="btn primary" style="width:100%">${rate ? 'Update' : 'Save'}</button>
+  </form>
+
+  <section class="card"><h2>REMINDERS ${isToday ? 'TODAY' : 'THIS DAY'}</h2>
+    ${rems.length ? `<ul class="list">${rems.map((r) => {
+      const done = r.done?.includes(d);
+      const overdue = !done && isToday && r.time <= now;
+      return `<li class="rem ${done ? 'done' : ''} ${overdue ? 'overdue' : ''}">
+        <input type="checkbox" data-act-change="remDone" data-id="${r.id}" ${done ? 'checked' : ''} aria-label="Done">
+        <span class="rem-time small">${esc(fmtHM(r.time))}</span><span class="grow rem-title">${esc(r.title)}</span></li>`;
+    }).join('')}</ul>` : '<p class="muted small" style="margin:0 0 8px">No reminders for this day.</p>'}
+    <button class="btn sm" data-go="daily:reminders" style="margin-top:8px">Manage reminders</button>
+  </section>
+
+  <section class="card"><h2>NOTES</h2>
+    <form data-form="note">
+      <textarea name="text" rows="2" required placeholder="Write a note…"></textarea>
+      <button class="btn primary" style="width:100%;margin-top:8px">Add note</button>
+    </form>
+    ${notes.length ? `<ul class="list" style="margin-top:8px">${notes.sort((a, b) => b.t - a.t).map((n) => `<li style="align-items:flex-start">
+      <span class="small muted" style="min-width:62px;padding-top:2px">${esc(fmtTs(n.t))}</span>
+      <span class="grow note-text">${esc(n.text)}</span>
+      <button class="x" data-act="delNote" data-id="${n.id}" aria-label="Delete note">×</button></li>`).join('')}</ul>` : ''}
+  </section>`;
+}
+
+async function viewNotes() {
+  const notes = (await db.all('notes')).sort((a, b) => b.date.localeCompare(a.date) || b.t - a.t);
+  const groups = new Map();
+  for (const n of notes) (groups.get(n.date) || groups.set(n.date, []).get(n.date)).push(n);
+  return `
+  <form class="card" data-form="note">
+    <h2>NEW NOTE · ${esc(fmtDate(state.date).toUpperCase())}</h2>
+    <textarea name="text" rows="3" required placeholder="Write anything…"></textarea>
+    <button class="btn primary" style="width:100%;margin-top:8px">Save note</button>
+  </form>
+  ${notes.length ? `<input type="search" data-search placeholder="Search notes" aria-label="Search notes" style="margin-bottom:8px">
+  <div id="noteList">${[...groups].map(([date, list]) => `<section class="card note-group">
+    <button class="day-h" data-act="openDaily" data-d="${date}">${esc(fmtDate(date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))} ›</button>
+    <ul class="list">${list.map((n) => `<li data-text="${esc(n.text.toLowerCase())}" style="align-items:flex-start">
+      <span class="small muted" style="min-width:62px;padding-top:2px">${esc(fmtTs(n.t))}</span>
+      <span class="grow note-text">${esc(n.text)}</span>
+      <button class="x" data-act="delNote" data-id="${n.id}" aria-label="Delete note">×</button></li>`).join('')}</ul>
+  </section>`).join('')}</div>` : '<p class="empty">No notes yet.</p>'}`;
+}
+
+async function viewReminders() {
+  const all = (await db.all('reminders')).sort((a, b) => a.time.localeCompare(b.time));
+  const tday = todayISO();
+  const perm = 'Notification' in window ? Notification.permission : 'unsupported';
+  const permText = {
+    granted: 'On ✓ — you get an alert when a reminder is due while the app is open or in the background.',
+    denied: 'Blocked. Turn on in iPhone Settings → Notifications → DayTrack.',
+    default: 'Off.',
+    unsupported: 'Only available after adding the app to your Home Screen (iOS 16.4+).',
+  }[perm];
+  return `
+  <form class="card" data-form="reminder" autocomplete="off">
+    <h2>NEW REMINDER</h2>
+    <label class="f">What<input name="title" required maxlength="80" placeholder="e.g. Take creatine"></label>
+    <div class="grid2">
+      <label class="f">Time<input name="time" type="time" required value="09:00"></label>
+      <label class="f">Repeat
+        <select name="repeat" data-repeat>
+          <option value="daily">Every day</option><option value="weekdays">Mon–Fri</option><option value="once">Once</option>
+        </select></label>
+    </div>
+    <label class="f" data-once hidden>Date<input name="date" type="date" value="${tday}" min="${tday}"></label>
+    <button class="btn primary" style="width:100%">Add reminder</button>
+  </form>
+
+  <section class="card"><h2>YOUR REMINDERS</h2>
+    ${all.length ? `<ul class="list">${all.map((r) => {
+      const past = r.repeat === 'once' && r.date < tday;
+      return `<li class="${past ? 'muted' : ''}"><span class="grow"><b>${esc(r.title)}</b><br>
+        <span class="small muted">${esc(fmtHM(r.time))} · ${esc(repeatLabel(r))}${past ? ' · past' : ''}</span></span>
+        ${past ? '' : `<button class="btn sm" data-act="ics" data-id="${r.id}">Add to Calendar</button>`}
+        <button class="x" data-act="delReminder" data-id="${r.id}" aria-label="Delete reminder">×</button></li>`;
+    }).join('')}</ul>` : '<p class="empty">No reminders yet.</p>'}
+  </section>
+
+  <section class="card"><h2>HOW YOU GET ALERTED</h2>
+    <p class="small" style="margin-top:0"><b>Reliable, even when the app is closed:</b> tap <b>Add to Calendar</b> on a reminder. It becomes a repeating iPhone Calendar event with an alert.</p>
+    <p class="small"><b>In-app alerts:</b> ${esc(permText)}</p>
+    ${perm === 'default' ? '<button class="btn" data-act="notifPerm">Turn on in-app alerts</button>' : ''}
+  </section>`;
+}
+
+async function viewHistory() {
+  const rows = (await db.all('daily')).filter((r) => r.mood || r.productivity || r.summary);
+  const byDate = new Map(rows.map((r) => [r.date, r]));
+  const days30 = lastDays(30, todayISO());
+  const avg = (key, days) => {
+    const v = days.map((d) => byDate.get(d)?.[key]).filter((x) => x);
+    return v.length ? round1(v.reduce((a, b) => a + b, 0) / v.length) : '—';
+  };
+  const d7 = lastDays(7, todayISO());
+  const rated30 = days30.filter((d) => byDate.has(d)).length;
+  return `
+  <section class="stats" style="margin-bottom:12px">
+    <div class="stat"><b>${avg('mood', d7)}</b><span>Avg mood · 7 days</span></div>
+    <div class="stat"><b>${avg('productivity', d7)}</b><span>Avg productivity · 7 days</span></div>
+    <div class="stat"><b>${avg('mood', days30)}</b><span>Avg mood · 30 days</span></div>
+    <div class="stat"><b>${avg('productivity', days30)}</b><span>Avg productivity · 30 days</span></div>
+  </section>
+  <section class="card"><h2>LAST 30 DAYS</h2>
+    ${rated30 >= 2 ? scoreChart(days30, byDate) : '<p class="empty">Rate at least two days to see your trend.</p>'}
+  </section>
+  <section class="card"><h2>PAST DAYS</h2>
+    ${rows.length ? `<ul class="list">${rows.sort((a, b) => b.date.localeCompare(a.date)).map((r) => `<li data-act="openDaily" data-d="${r.date}" style="cursor:pointer;align-items:flex-start">
+      <span class="grow"><b>${esc(fmtDate(r.date))}</b>
+        ${r.summary ? `<br><span class="small muted note-text">${esc(r.summary.length > 110 ? r.summary.slice(0, 110) + '…' : r.summary)}</span>` : ''}</span>
+      <span class="score mood">${r.mood ?? '–'}</span><span class="score prod">${r.productivity ?? '–'}</span></li>`).join('')}</ul>
+      <div class="legend" style="margin-top:8px"><span><i class="mood"></i>Mood</span><span><i class="prod"></i>Productivity</span></div>`
+      : '<p class="empty">No rated days yet. Rate today in <b>Today</b>.</p>'}
+  </section>`;
+}
+
+/* =====================  SETTINGS  ===================== */
 async function viewSettings() {
   const foods = (await db.all('foods')).sort((a, b) => a.name.localeCompare(b.name));
   const persisted = navigator.storage?.persisted ? await navigator.storage.persisted() : null;
-  const s = settings;
   return `<form class="card" data-form="settings">
-    <h2>DAILY GOALS</h2>
-    <div class="grid2">
-      <label class="f">Calories (kcal)<input name="kcal" type="number" inputmode="numeric" min="0" value="${s.kcal}"></label>
-      <label class="f">Protein (g)<input name="protein" type="number" inputmode="numeric" min="0" value="${s.protein}"></label>
-      <label class="f">Water (ml)<input name="water" type="number" inputmode="numeric" min="0" step="50" value="${s.water}"></label>
-      <label class="f">Glass size (ml)<input name="glass" type="number" inputmode="numeric" min="50" step="50" value="${s.glass}"></label>
-    </div>
+    <h2>UNITS</h2>
     <label class="f">Weight unit
-      <select name="unit"><option ${s.unit === 'kg' ? 'selected' : ''}>kg</option><option ${s.unit === 'lb' ? 'selected' : ''}>lb</option></select>
+      <select name="unit"><option ${settings.unit === 'kg' ? 'selected' : ''}>kg</option><option ${settings.unit === 'lb' ? 'selected' : ''}>lb</option></select>
     </label>
-    <button class="btn primary" style="width:100%">Save goals</button>
+    <button class="btn primary" style="width:100%">Save</button>
+    <p class="small muted" style="margin-bottom:0">Calorie, water and sleep targets are edited in their own Gym tabs.</p>
   </form>
 
   <section class="card"><h2>BACKUP</h2>
@@ -385,19 +693,23 @@ async function viewSettings() {
   <section class="card"><h2>DANGER ZONE</h2>
     <button class="btn danger" data-act="wipe" style="width:100%">Delete all data</button>
   </section>
-  <p class="small muted center">GymTrack · works offline · no account</p>`;
+  <p class="small muted center">DayTrack · works offline · no account</p>`;
 }
 
 /* ---------- Actions ---------- */
 async function addWater(delta) {
-  const ml = Math.max(0, (await waterFor(state.date)) + delta);
-  await db.put('water', { date: state.date, ml });
-  if (delta > 0 && ml >= settings.water && ml - delta < settings.water) toast('Water goal hit 💧');
+  const r = await waterRec(state.date);
+  r.log ||= [];
+  const before = r.ml;
+  r.log.push({ t: Date.now(), ml: delta });
+  r.ml = before + delta;
+  await db.put('water', r);
+  if (r.ml >= settings.water && before < settings.water) toast('Water target reached 💧', true);
+  else toast(`+${delta} ml`);
 }
 
 async function addSets(exercise, w, r, n) {
   exercise = exercise.trim().replace(/\s+/g, ' ');
-  // reuse existing casing for the same exercise name
   const known = [...new Set((await db.all('workouts')).map((x) => x.exercise))];
   exercise = known.find((k) => k.toLowerCase() === exercise.toLowerCase()) || exercise;
 
@@ -407,10 +719,8 @@ async function addSets(exercise, w, r, n) {
   for (let i = 0; i < n; i++) rec.sets.push({ w, r });
   await db.put('workouts', rec);
 
-  if (!(await db.get('days', state.date))?.status) {
-    const d = (await db.get('days', state.date)) || { date: state.date };
-    await db.put('days', { ...d, status: 'train' });
-  }
+  const day = (await db.get('days', state.date)) || { date: state.date };
+  if (!day.status) await db.put('days', { ...day, status: 'train' });
 
   if (prior && (w > prior.weight || (w === prior.weight && r > prior.reps))) toast(`New PR on ${exercise}! 🏆 ${w} ${settings.unit} × ${r}`, true);
   else if (prior && e1rm(w, r) > prior.e1rm + 0.01) toast(`New est. 1RM on ${exercise} 🏆`, true);
@@ -419,13 +729,54 @@ async function addSets(exercise, w, r, n) {
   Object.assign(state, { lastExercise: exercise, lastW: w, lastR: r });
 }
 
+function buildICS(r) {
+  let start = r.repeat === 'once' ? r.date : todayISO();
+  if (r.repeat === 'weekdays') while ([0, 6].includes(new Date(start + 'T00:00:00').getDay())) start = addDays(start, 1);
+  const dt = `${start.replace(/-/g, '')}T${r.time.replace(':', '')}00`;
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  const txt = (s) => s.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
+  const rule = r.repeat === 'daily' ? 'RRULE:FREQ=DAILY' : r.repeat === 'weekdays' ? 'RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR' : null;
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//DayTrack//EN', 'CALSCALE:GREGORIAN', 'BEGIN:VEVENT',
+    `UID:daytrack-${r.id}-${r.createdAt || 0}@daytrack`, `DTSTAMP:${stamp}`, `DTSTART:${dt}`, 'DURATION:PT15M', rule,
+    `SUMMARY:${txt(r.title)}`, 'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${txt(r.title)}`, 'TRIGGER:PT0M', 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR'].filter(Boolean).join('\r\n');
+}
+
+function openICS(r) {
+  const ics = buildICS(r);
+  // Served by the service worker as a real text/calendar page, so iOS shows its "Add to Calendar" sheet.
+  if (navigator.serviceWorker?.controller) { location.href = `calendar.ics?d=${encodeURIComponent(ics)}`; return; }
+  const file = new File([ics], 'reminder.ics', { type: 'text/calendar' });
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: 'reminder.ics' });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+async function notify(title, body, tag) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (reg) await reg.showNotification(title, { body, tag, icon: 'icons/icon-192.png' });
+    else new Notification(title, { body, tag });
+  } catch {}
+}
+
+async function checkReminders() {
+  const t = todayISO(), now = nowHM();
+  const due = remindersFor(await db.all('reminders'), t)
+    .filter((r) => r.time <= now && !r.done?.includes(t) && r.notified !== t);
+  if (!due.length) return;
+  for (const r of due) { r.notified = t; await db.put('reminders', r); notify('Reminder', r.title, 'rem-' + r.id); }
+  toast(due.length === 1 ? `⏰ ${due[0].title}` : `⏰ ${due.length} reminders due`, true);
+}
+
 async function exportData() {
-  const data = { app: 'gymtrack', version: DB_VER, exportedAt: new Date().toISOString() };
+  const data = { app: 'daytrack', version: DB_VER, exportedAt: new Date().toISOString() };
   for (const s of STORES) data[s] = await db.all(s);
-  const name = `gymtrack-backup-${todayISO()}.json`;
+  const name = `daytrack-backup-${todayISO()}.json`;
   const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
   if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: 'GymTrack backup' }); return; }
+    try { await navigator.share({ files: [file], title: 'DayTrack backup' }); return; }
     catch (e) { if (e.name === 'AbortError') return; }
   }
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: name });
@@ -436,13 +787,12 @@ async function exportData() {
 async function importData(file) {
   let data;
   try { data = JSON.parse(await file.text()); } catch { return toast('That file is not valid JSON'); }
-  if (data?.app !== 'gymtrack') return toast('Not a GymTrack backup');
+  if (!['daytrack', 'gymtrack'].includes(data?.app)) return toast('Not a DayTrack backup');
   if (!confirm('Replace ALL current data with this backup?')) return;
   for (const s of STORES) {
     await db.clear(s);
     for (const row of data[s] || []) await db.put(s, row);
   }
-  settings = { ...DEFAULTS };
   await loadSettings();
   toast('Backup restored');
   render();
@@ -450,22 +800,33 @@ async function importData(file) {
 
 /* ---------- Events ---------- */
 document.addEventListener('click', async (e) => {
+  const secBtn = e.target.closest('[data-section]');
+  if (secBtn) { go(secBtn.dataset.section); return render(); }
   const tabBtn = e.target.closest('[data-tab]');
   if (tabBtn) {
-    state.tab = tabBtn.dataset.tab;
-    if (state.tab === 'prs') state.prExercise = null;
-    window.scrollTo(0, 0);
+    if (tabBtn.dataset.tab === 'prs') state.prExercise = null;
+    go(state.section, tabBtn.dataset.tab);
     return render();
   }
+  const goEl = e.target.closest('[data-go]');
+  if (goEl) { const [s, t] = goEl.dataset.go.split(':'); go(s, t); return render(); }
+
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const d = el.dataset;
   switch (d.act) {
-    case 'settings': state.tab = 'settings'; break;
+    case 'settings': state.settings = true; window.scrollTo(0, 0); break;
     case 'prevDay': state.date = addDays(state.date, -1); break;
     case 'nextDay': if (state.date < todayISO()) state.date = addDays(state.date, 1); break;
     case 'goToday': state.date = todayISO(); break;
     case 'water': await addWater(num(d.ml)); break;
+    case 'waterDel': {
+      const r = await waterRec(state.date);
+      const [gone] = r.log.splice(Number(d.i), 1);
+      r.ml = Math.max(0, r.ml - (gone?.ml || 0));
+      await db.put('water', r);
+      break;
+    }
     case 'dayStatus': {
       const cur = (await db.get('days', state.date)) || { date: state.date };
       await db.put('days', { ...cur, status: cur.status === d.s ? '' : d.s });
@@ -486,6 +847,7 @@ document.addEventListener('click', async (e) => {
     }
     case 'delMeal': await db.del('meals', Number(d.id)); break;
     case 'delFood': await db.del('foods', Number(d.id)); break;
+    case 'delSleep': if (!confirm('Delete this sleep entry?')) return; await db.del('sleep', state.date); break;
     case 'prOpen': state.prExercise = d.ex; window.scrollTo(0, 0); break;
     case 'prBack': state.prExercise = null; break;
     case 'prevMonth': case 'nextMonth': {
@@ -494,13 +856,21 @@ document.addEventListener('click', async (e) => {
       state.calMonth = `${nd.getFullYear()}-${String(nd.getMonth() + 1).padStart(2, '0')}`;
       break;
     }
-    case 'openDay': state.date = d.d; state.tab = 'today'; window.scrollTo(0, 0); break;
+    case 'openGymDay': state.date = d.d; go('gym', 'progress'); break;
+    case 'openDaily': state.date = d.d; go('daily', 'today'); break;
+    case 'delNote': if (!confirm('Delete this note?')) return; await db.del('notes', Number(d.id)); break;
+    case 'delReminder': if (!confirm('Delete this reminder?')) return; await db.del('reminders', Number(d.id)); break;
+    case 'ics': return openICS(await db.get('reminders', Number(d.id)));
+    case 'notifPerm':
+      if (!('Notification' in window)) { toast('Add the app to your Home Screen first'); return; }
+      await Notification.requestPermission();
+      break;
     case 'export': return exportData();
     case 'import': return $('#importFile').click();
     case 'wipe':
-      if (!confirm('Delete ALL workouts, food, water and day logs? Export a backup first if unsure.')) return;
+      if (!confirm('Delete ALL gym and daily data? Export a backup first if unsure.')) return;
       for (const s of STORES) await db.clear(s);
-      settings = { ...DEFAULTS };
+      await loadSettings();
       toast('All data deleted');
       break;
     default: return;
@@ -509,16 +879,24 @@ document.addEventListener('click', async (e) => {
 });
 
 document.addEventListener('change', async (e) => {
-  if (e.target.id === 'importFile' && e.target.files[0]) {
-    await importData(e.target.files[0]);
-    e.target.value = '';
-    return;
+  const t = e.target;
+  if (t.id === 'importFile' && t.files[0]) { await importData(t.files[0]); t.value = ''; return; }
+  if (t.matches('[data-repeat]')) { const once = t.value === 'once'; const f = $('[data-once]'); f.hidden = !once; return; }
+  if (t.dataset.actChange === 'remDone') {
+    const r = await db.get('reminders', Number(t.dataset.id));
+    const set = new Set(r.done || []);
+    t.checked ? set.add(state.date) : set.delete(state.date);
+    r.done = [...set].sort().slice(-120);
+    await db.put('reminders', r);
+    render();
   }
-  if (e.target.dataset.actChange === 'dayNote') {
-    const cur = (await db.get('days', state.date)) || { date: state.date };
-    await db.put('days', { ...cur, note: e.target.value.trim() });
-    toast('Note saved');
-  }
+});
+
+document.addEventListener('input', (e) => {
+  if (!e.target.matches('[data-search]')) return;
+  const q = e.target.value.trim().toLowerCase();
+  document.querySelectorAll('#noteList li[data-text]').forEach((li) => { li.hidden = q && !li.dataset.text.includes(q); });
+  document.querySelectorAll('#noteList .note-group').forEach((g) => { g.hidden = !g.querySelector('li[data-text]:not([hidden])'); });
 });
 
 document.addEventListener('submit', async (e) => {
@@ -544,22 +922,75 @@ document.addEventListener('submit', async (e) => {
       toast('Food added');
       break;
     }
-    case 'settings': {
-      for (const k of ['kcal', 'protein', 'water', 'glass']) await saveSetting(k, Math.max(0, Math.round(num(f[k]))) || DEFAULTS[k]);
-      await saveSetting('unit', f.unit === 'lb' ? 'lb' : 'kg');
-      toast('Goals saved');
+    case 'foodTargets':
+      await saveSetting('kcal', Math.round(num(f.kcal)) || DEFAULTS.kcal);
+      await saveSetting('protein', Math.round(num(f.protein)) || DEFAULTS.protein);
+      toast('Target saved');
+      break;
+    case 'waterTargets':
+      await saveSetting('water', Math.round(num(f.water)) || DEFAULTS.water);
+      await saveSetting('glass', Math.round(num(f.glass)) || DEFAULTS.glass);
+      toast('Target saved');
+      break;
+    case 'waterCustom': {
+      const ml = Math.round(num(f.ml));
+      if (ml > 0) await addWater(ml);
       break;
     }
+    case 'sleep': {
+      let mins = toMin(f.wake) - toMin(f.bed);
+      if (mins <= 0) mins += 1440;
+      await db.put('sleep', { date: state.date, bed: f.bed, wake: f.wake, mins, quality: f.quality ? Number(f.quality) : null });
+      toast(`Sleep saved · ${dur(mins)}`);
+      break;
+    }
+    case 'sleepTarget':
+      await saveSetting('sleepHours', Math.min(12, Math.max(4, num(f.sleepHours))) || DEFAULTS.sleepHours);
+      toast('Target saved');
+      break;
+    case 'rate': {
+      const rec = {
+        date: state.date,
+        mood: f.mood ? Number(f.mood) : null,
+        productivity: f.productivity ? Number(f.productivity) : null,
+        summary: (f.summary || '').trim(),
+        updatedAt: Date.now(),
+      };
+      if (!rec.mood && !rec.productivity && !rec.summary) { toast('Pick a rating or write a summary'); return; }
+      await db.put('daily', rec);
+      toast('Day saved ✓');
+      break;
+    }
+    case 'note': {
+      const text = (f.text || '').trim();
+      if (!text) return;
+      await db.put('notes', { date: state.date, text, t: Date.now() });
+      toast('Note added');
+      break;
+    }
+    case 'reminder': {
+      const r = { title: f.title.trim(), time: f.time, repeat: f.repeat, date: f.repeat === 'once' ? (f.date || todayISO()) : null, done: [], createdAt: Date.now() };
+      if (!r.title || !r.time) return;
+      // don't ping immediately for a time that already passed today
+      if (r.time <= nowHM() && remindersFor([r], todayISO()).length) r.notified = todayISO();
+      await db.put('reminders', r);
+      toast('Reminder added');
+      break;
+    }
+    case 'settings':
+      await saveSetting('unit', f.unit === 'lb' ? 'lb' : 'kg');
+      toast('Saved');
+      break;
   }
   render();
 });
 
-// When the app comes back after midnight, move "today" forward
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   const t = todayISO();
   if (state.lastSeenDay && state.lastSeenDay !== t && state.date === state.lastSeenDay) { state.date = t; render(); }
   state.lastSeenDay = t;
+  checkReminders();
 });
 
 /* ---------- Boot ---------- */
@@ -567,9 +998,10 @@ document.addEventListener('visibilitychange', () => {
   state.lastSeenDay = todayISO();
   await loadSettings();
   await render();
-  // Ask the browser not to evict our data (granted automatically for Home Screen apps on iOS)
   navigator.storage?.persist?.().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').catch((err) => console.warn('SW failed', err));
   }
+  checkReminders();
+  setInterval(checkReminders, 30000);
 })();

@@ -1,7 +1,8 @@
-/* Service worker: makes GymTrack open with no internet.
-   Serves files from cache instantly, and quietly refreshes the cache in the
-   background, so a new version you upload shows up on the next launch. */
-const CACHE = 'gymtrack-v1';
+/* Service worker: makes DayTrack open with no internet.
+   Serves files from cache instantly and refreshes the cache in the background,
+   so a new version you upload shows up on the next launch.
+   Bump CACHE whenever you change the app files. */
+const CACHE = 'daytrack-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -27,7 +28,18 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
+  const url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== location.origin) return;
+
+  // Reminder -> calendar event. The app builds the .ics text and opens calendar.ics?d=...
+  // Returning it as text/calendar makes iOS show its "Add to Calendar" sheet, fully offline.
+  if (url.pathname.endsWith('/calendar.ics')) {
+    e.respondWith(new Response(url.searchParams.get('d') || '', {
+      headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'Content-Disposition': 'inline; filename="reminder.ics"' },
+    }));
+    return;
+  }
+
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(req, { ignoreSearch: true });
@@ -37,4 +49,13 @@ self.addEventListener('fetch', (e) => {
     if (cached) { e.waitUntil(network); return cached; }
     return (await network) || (await cache.match('./index.html')) || Response.error();
   })());
+});
+
+// Tapping a reminder notification opens the app
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+      .then((list) => (list[0] ? list[0].focus() : self.clients.openWindow('./')))
+  );
 });
