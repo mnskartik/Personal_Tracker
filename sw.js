@@ -2,7 +2,7 @@
    Serves files from cache instantly and refreshes the cache in the background,
    so a new version you upload shows up on the next launch.
    Bump CACHE whenever you change the app files. */
-const CACHE = 'daytrack-v2';
+const CACHE = 'daytrack-v3';
 const ASSETS = [
   './',
   './index.html',

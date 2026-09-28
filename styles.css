@@ -229,3 +229,73 @@ details summary::before { content: '✎ '; }
 .chart .pt.mood { fill: var(--mood); }
 .chart .pt.prod { fill: var(--water); }
 .chart text.sel { fill: var(--text); font-weight: 700; }
+
+/* ---- v3: quotes + interactions ---- */
+/* press feedback on everything tappable */
+.btn, .chip, .x, .icon-btn, .tabs button, .seg button, .mini .stat, .pills span, .cal button,
+.glance li, .list li[data-act], .day-h, .stepper button {
+  transition: transform .12s ease, opacity .12s ease, background-color .2s ease, color .2s ease;
+}
+.btn:active, .chip:active, .x:active, .icon-btn:active, .tabs button:active, .seg button:active,
+.mini .stat:active, .pills span:active, .cal button:active, .stepper button:active { transform: scale(.94); opacity: .85; }
+.glance li:active, .list li[data-act]:active { opacity: .6; }
+.tabs button.on span { display: inline-block; animation: pop .3s ease; }
+
+/* screen change animation */
+#view.enter { animation: fadeUp .22s ease-out; }
+#view.enter.from-right { animation: fromRight .22s ease-out; }
+#view.enter.from-left { animation: fromLeft .22s ease-out; }
+#view.enter .bar > i, #view.enter .mini-bar > i { animation: grow .7s cubic-bezier(.2,.8,.2,1); }
+#view.enter .chart rect { animation: rise .6s cubic-bezier(.2,.8,.2,1) both; transform-origin: bottom; transform-box: fill-box; }
+@keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } }
+@keyframes fromRight { from { opacity: 0; transform: translateX(24px); } }
+@keyframes fromLeft { from { opacity: 0; transform: translateX(-24px); } }
+@keyframes grow { from { width: 0; } }
+@keyframes rise { from { transform: scaleY(0); } }
+@keyframes pop { 50% { transform: scale(1.3); } }
+
+/* tap the date to pick any day */
+.date-tap { position: relative; display: inline-block; cursor: pointer; overflow: hidden; vertical-align: top; }
+.date-tap .caret { font-size: 11px; color: var(--muted); }
+.date-tap input.date-pick { position: absolute; inset: 0; width: 100%; height: 100%; min-width: 0; min-height: 0; opacity: 0; padding: 0; margin: 0; border: 0; cursor: pointer; }
+
+/* +/- steppers under workout fields */
+.stepper { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: -2px 0 10px; }
+.stepper button {
+  border: 1px solid var(--line); background: var(--card-2); color: var(--text);
+  border-radius: 8px; padding: 6px 0; font-size: 18px; font-weight: 700; line-height: 1;
+}
+
+/* quote card */
+.greet { margin: -4px 0 10px; color: var(--muted); font-weight: 600; }
+.quote { background: linear-gradient(135deg, color-mix(in srgb, var(--mood) 16%, var(--card)), var(--card) 70%); }
+.quote-text {
+  margin: 0 0 10px; font: italic 19px/1.45 "Iowan Old Style", Georgia, "Times New Roman", serif;
+  cursor: pointer; animation: fadeUp .35s ease-out;
+}
+.quote cite { font-style: normal; font-size: 13px; color: var(--muted); }
+.quote-actions { gap: 0; }
+.quote-actions .icon-btn { font-size: 20px; padding: 4px 8px; }
+.icon-btn.heart.fav { color: var(--warn); animation: pop .35s ease; }
+
+/* water mini bar inside the day log */
+.mini-bar { display: block; height: 5px; background: var(--card-2); border-radius: 99px; overflow: hidden; margin-top: 5px; max-width: 170px; }
+.mini-bar > i { display: block; height: 100%; background: var(--water); border-radius: 99px; }
+
+/* toast with Undo */
+#toast { display: flex; align-items: center; gap: 14px; justify-content: center; }
+#toast.act { pointer-events: auto; }
+#toast button { background: none; border: 0; color: var(--accent); font-weight: 800; font-size: 14px; padding: 2px 4px; }
+#toast.gold button { color: #1a1200; }
+
+/* confetti burst */
+.confetti {
+  position: fixed; left: 50%; bottom: calc(110px + env(safe-area-inset-bottom)); z-index: 50; pointer-events: none;
+  font-size: 18px; font-weight: 800; animation: burst 1.2s cubic-bezier(.15,.7,.3,1) forwards;
+}
+@keyframes burst { to { transform: translate(var(--dx), var(--dy)) rotate(var(--r)); opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, #view.enter, #view.enter * { animation: none !important; transition: none !important; }
+}
+.quote details summary::before { content: '♥ '; color: var(--warn); }

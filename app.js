@@ -75,19 +75,109 @@ const pref = {
 };
 
 let toastTimer;
-function toast(msg, gold = false) {
+// toast(msg, gold) — or toast(msg, false, undoFn) to show an "Undo" button for a few seconds
+function toast(msg, gold = false, undo = null) {
   const t = $('#toast');
-  t.textContent = msg;
-  t.className = 'show' + (gold ? ' gold' : '');
+  state.undo = undo;
+  t.innerHTML = `<span>${esc(msg)}</span>${undo ? '<button data-act="undo">Undo</button>' : ''}`;
+  t.className = 'show' + (gold ? ' gold' : '') + (undo ? ' act' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = ''), gold ? 2600 : 1800);
+  toastTimer = setTimeout(() => { t.className = ''; state.undo = null; }, undo ? 4500 : gold ? 2600 : 1800);
+}
+
+// Small burst of confetti for wins (PR, water target, great day)
+function celebrate(symbols = ['✦', '●', '▲', '★']) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const colors = ['var(--accent)', 'var(--gold)', 'var(--water)', 'var(--mood)'];
+  for (let i = 0; i < 22; i++) {
+    const s = document.createElement('span');
+    s.className = 'confetti';
+    s.textContent = symbols[i % symbols.length];
+    s.style.color = colors[i % colors.length];
+    s.style.setProperty('--dx', `${Math.round((Math.random() - 0.5) * 320)}px`);
+    s.style.setProperty('--dy', `${Math.round(-180 - Math.random() * 260)}px`);
+    s.style.setProperty('--r', `${Math.round((Math.random() - 0.5) * 540)}deg`);
+    s.style.animationDelay = `${Math.random() * 120}ms`;
+    document.body.appendChild(s);
+    setTimeout(() => s.remove(), 1400);
+  }
+}
+
+/* ---------- Daily quotes (works offline; one quote per day) ---------- */
+const QUOTES = [
+  ['It is not that we have a short time to live, but that we waste a lot of it.', 'Seneca'],
+  ['We suffer more often in imagination than in reality.', 'Seneca'],
+  ['Difficulties strengthen the mind, as labour does the body.', 'Seneca'],
+  ['While we are postponing, life speeds by.', 'Seneca'],
+  ['Begin at once to live, and count each separate day as a separate life.', 'Seneca'],
+  ['As is a tale, so is life: not how long it is, but how good it is, is what matters.', 'Seneca'],
+  ['Associate with people who are likely to improve you.', 'Seneca'],
+  ['Waste no more time arguing what a good man should be. Be one.', 'Marcus Aurelius'],
+  ['Very little is needed to make a happy life.', 'Marcus Aurelius'],
+  ['The happiness of your life depends upon the quality of your thoughts.', 'Marcus Aurelius'],
+  ['If it is not right, do not do it; if it is not true, do not say it.', 'Marcus Aurelius'],
+  ['Confine yourself to the present.', 'Marcus Aurelius'],
+  ['The impediment to action advances action. What stands in the way becomes the way.', 'Marcus Aurelius'],
+  ['First say to yourself what you would be; and then do what you have to do.', 'Epictetus'],
+  ['No man is free who is not master of himself.', 'Epictetus'],
+  ['Men are disturbed not by things, but by the opinions about things.', 'Epictetus'],
+  ['Wealth consists not in having great possessions, but in having few wants.', 'Epictetus'],
+  ["Don't explain your philosophy. Embody it.", 'Epictetus'],
+  ['The journey of a thousand miles begins with a single step.', 'Lao Tzu'],
+  ['Nature does not hurry, yet everything is accomplished.', 'Lao Tzu'],
+  ['Mastering others is strength; mastering yourself is true power.', 'Lao Tzu'],
+  ['He who knows others is wise; he who knows himself is enlightened.', 'Lao Tzu'],
+  ['Well begun is half done.', 'Aristotle'],
+  ['Happiness depends upon ourselves.', 'Aristotle'],
+  ['Pleasure in the job puts perfection in the work.', 'Aristotle'],
+  ['The roots of education are bitter, but the fruit is sweet.', 'Aristotle'],
+  ['Real knowledge is to know the extent of one’s ignorance.', 'Confucius'],
+  ['When anger rises, think of the consequences.', 'Confucius'],
+  ['Arise, awake, and stop not till the goal is reached.', 'Swami Vivekananda'],
+  ['Take up one idea. Make that one idea your life.', 'Swami Vivekananda'],
+  ['We are what our thoughts have made us; so take care about what you think.', 'Swami Vivekananda'],
+  ['You have a right to your actions, but never to the fruits of your actions.', 'Bhagavad Gita'],
+  ['A man is made by his belief. As he believes, so he is.', 'Bhagavad Gita'],
+  ['Strength does not come from physical capacity. It comes from an indomitable will.', 'Mahatma Gandhi'],
+  ['Well done is better than well said.', 'Benjamin Franklin'],
+  ['Lost time is never found again.', 'Benjamin Franklin'],
+  ['Energy and persistence conquer all things.', 'Benjamin Franklin'],
+  ['Early to bed and early to rise, makes a man healthy, wealthy, and wise.', 'Benjamin Franklin'],
+  ['Diligence is the mother of good luck.', 'Benjamin Franklin'],
+  ['Never leave that till tomorrow which you can do today.', 'Benjamin Franklin'],
+  ['Nothing great was ever achieved without enthusiasm.', 'Ralph Waldo Emerson'],
+  ['Self-trust is the first secret of success.', 'Ralph Waldo Emerson'],
+  ['Write it on your heart that every day is the best day in the year.', 'Ralph Waldo Emerson'],
+  ['Our life is frittered away by detail. Simplify, simplify.', 'Henry David Thoreau'],
+  ['Knowing is not enough; we must apply.', 'Johann Wolfgang von Goethe'],
+  ['He who has a why to live can bear almost any how.', 'Friedrich Nietzsche'],
+  ['Great things are done by a series of small things brought together.', 'Vincent van Gogh'],
+  ['Nothing is particularly hard if you divide it into small jobs.', 'Henry Ford'],
+  ['Genius is one percent inspiration, ninety-nine percent perspiration.', 'Thomas Edison'],
+  ['Life is like riding a bicycle. To keep your balance you must keep moving.', 'Albert Einstein'],
+  ['Do what you can, with what you have, where you are.', 'Theodore Roosevelt'],
+  ['Our greatest glory is not in never falling, but in rising every time we fall.', 'Oliver Goldsmith'],
+  ['Act as if what you do makes a difference. It does.', 'William James'],
+  ['Be kind, for everyone you meet is fighting a hard battle.', 'Ian Maclaren'],
+  ['To be, rather than to seem.', 'Cicero'],
+  ['Fall seven times, stand up eight.', 'Japanese proverb'],
+  ['Be not afraid of going slowly; be afraid only of standing still.', 'Chinese proverb'],
+  ['The man who moves a mountain begins by carrying away small stones.', 'Chinese proverb'],
+  ['Slow and steady wins the race.', 'Aesop'],
+  ['Tomorrow is often the busiest day of the week.', 'Spanish proverb'],
+].map(([q, a]) => ({ q, a }));
+
+function quoteFor(date, offset = 0) {
+  const day = Math.floor(new Date(date + 'T00:00:00').getTime() / 864e5);
+  const n = QUOTES.length;
+  return QUOTES[(((day * 7 + offset) % n) + n) % n]; // ×7 spreads authors so the same one rarely repeats on consecutive days
 }
 
 /* ---------- Settings / targets ---------- */
 const DEFAULTS = { kcal: 2200, protein: 140, water: 3000, glass: 250, unit: 'kg', sleepHours: 8 };
 let settings = { ...DEFAULTS };
 async function loadSettings() {
-  settings = { ...DEFAULTS };
+  settings = { ...DEFAULTS, favQuotes: [] };
   for (const r of await db.all('settings')) settings[r.key] = r.value;
 }
 async function saveSetting(key, value) { settings[key] = value; await db.put('settings', { key, value }); }
@@ -128,7 +218,19 @@ async function render() {
   };
   const title = state.settings ? 'Settings' : TITLES[sec][state.tab[sec]];
   const html = await (state.settings ? viewSettings() : views[sec][state.tab[sec]]());
-  $('#view').innerHTML = `<h1 class="vh">${esc(title)}</h1>` + html;
+  const view = $('#view');
+  view.innerHTML = `<h1 class="vh">${esc(title)}</h1>` + html;
+  // animate only when the screen actually changes (tab, section or day), not on every tap
+  const key = `${state.settings ? 'settings' : sec + ':' + state.tab[sec]}|${state.date}|${state.prExercise || ''}`;
+  if (key !== state.viewKey) {
+    const dir = state.slide || '';
+    state.slide = '';
+    view.classList.remove('enter', 'from-left', 'from-right');
+    void view.offsetWidth; // restart the CSS animation
+    view.classList.add('enter');
+    if (dir) view.classList.add(dir);
+  }
+  state.viewKey = key;
 }
 
 function go(section, tab) {
@@ -143,7 +245,9 @@ function dateBar() {
   const isToday = state.date === todayISO();
   return `<div class="datebar">
     <button class="btn sm" data-act="prevDay" aria-label="Previous day">‹</button>
-    <div class="center"><strong>${isToday ? 'Today' : esc(fmtDate(state.date))}</strong>
+    <div class="center date-center">
+      <label class="date-tap"><strong>${isToday ? 'Today' : esc(fmtDate(state.date))} <span class="caret">▾</span></strong>
+        <input type="date" class="date-pick" data-act-change="pickDate" value="${state.date}" max="${todayISO()}" aria-label="Pick a date"></label>
       ${isToday ? `<div class="small muted">${esc(fmtDate(state.date))}</div>` : `<div><button class="btn ghost sm" data-act="goToday">Jump to today</button></div>`}
     </div>
     <button class="btn sm" data-act="nextDay" aria-label="Next day" ${isToday ? 'disabled style="opacity:.3"' : ''}>›</button>
@@ -295,9 +399,12 @@ async function viewProgress() {
     </label>
     <datalist id="exList">${exercises.map((e) => `<option value="${esc(e)}">`).join('')}</datalist>
     <div class="grid3">
-      <label class="f">Weight (${u})<input name="w" type="number" inputmode="decimal" step="any" min="0" required value="${esc(state.lastW ?? '')}"></label>
-      <label class="f">Reps<input name="r" type="number" inputmode="numeric" min="1" step="1" required value="${esc(state.lastR ?? '')}"></label>
-      <label class="f">× Sets<input name="n" type="number" inputmode="numeric" min="1" max="20" step="1" value="1"></label>
+      <div><label class="f">Weight (${u})<input name="w" type="number" inputmode="decimal" step="any" min="0" required value="${esc(state.lastW ?? '')}"></label>
+        <div class="stepper"><button type="button" data-act="step" data-f="w" data-d="-2.5" aria-label="Weight minus 2.5">−</button><button type="button" data-act="step" data-f="w" data-d="2.5" aria-label="Weight plus 2.5">+</button></div></div>
+      <div><label class="f">Reps<input name="r" type="number" inputmode="numeric" min="1" step="1" required value="${esc(state.lastR ?? '')}"></label>
+        <div class="stepper"><button type="button" data-act="step" data-f="r" data-d="-1" aria-label="Reps minus 1">−</button><button type="button" data-act="step" data-f="r" data-d="1" aria-label="Reps plus 1">+</button></div></div>
+      <div><label class="f">× Sets<input name="n" type="number" inputmode="numeric" min="1" max="20" step="1" value="1"></label>
+        <div class="stepper"><button type="button" data-act="step" data-f="n" data-d="-1" aria-label="Sets minus 1">−</button><button type="button" data-act="step" data-f="n" data-d="1" aria-label="Sets plus 1">+</button></div></div>
     </div>
     <button class="btn primary" style="width:100%">Add</button>
   </form>
@@ -529,20 +636,48 @@ async function viewDailyToday() {
   const gymLine = workouts.length ? `${workouts.map((w) => esc(w.exercise)).join(', ')} · ${sets} set${sets === 1 ? '' : 's'}`
     : gday?.status === 'rest' ? 'Rest day' : '<span class="muted">Not logged</span>';
 
+  if (state.quoteDate !== d) { state.quoteDate = d; state.quoteOffset = 0; }
+  const quote = quoteFor(d, state.quoteOffset);
+  const favs = settings.favQuotes || [];
+  const isFav = favs.some((f) => f.q === quote.q);
+  const hour = new Date().getHours();
+  const greet = hour < 5 ? 'Up late' : hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+
   return dateBar() + `
+  ${isToday ? `<p class="greet">${greet} 👋</p>` : ''}
+  <section class="card quote">
+    <h2>${state.quoteOffset ? 'ANOTHER QUOTE' : isToday ? "TODAY'S QUOTE" : 'QUOTE OF THE DAY'}</h2>
+    <blockquote class="quote-text" data-act="quoteNext" title="Tap for another quote">“${esc(quote.q)}”</blockquote>
+    <div class="row between">
+      <cite>— ${esc(quote.a)}</cite>
+      <div class="row quote-actions">
+        <button class="icon-btn" data-act="quoteNext" aria-label="Another quote">↻</button>
+        <button class="icon-btn heart ${isFav ? 'fav' : ''}" data-act="quoteFav" aria-label="${isFav ? 'Remove from saved' : 'Save quote'}">${isFav ? '♥' : '♡'}</button>
+        <button class="icon-btn" data-act="quoteShare" aria-label="Share quote">⤴</button>
+      </div>
+    </div>
+    ${state.quoteOffset ? '<button class="btn ghost sm" data-act="quoteToday" style="margin-top:6px">Back to today’s quote</button>' : ''}
+    ${favs.length ? `<details ${state.favOpen ? 'open' : ''} style="margin-top:10px"><summary>Saved quotes (${favs.length})</summary>
+      <ul class="list">${favs.map((f, i) => `<li style="align-items:flex-start"><span class="grow small">“${esc(f.q)}” <span class="muted">— ${esc(f.a)}</span></span>
+        <button class="x" data-act="quoteUnfav" data-i="${i}" aria-label="Remove saved quote">×</button></li>`).join('')}</ul></details>` : ''}
+  </section>
+
   <section class="card"><h2>DAY LOG</h2>
     <ul class="list glance">
       <li data-go="gym:sleep"><span>Sleep</span><span class="grow">${sl ? `${dur(sl.mins)}${sl.quality ? ` · quality ${sl.quality}/5` : ''}` : '<span class="muted">Not logged</span>'}</span><span class="muted">›</span></li>
       <li data-go="gym:progress"><span>Gym</span><span class="grow">${gymLine}</span><span class="muted">›</span></li>
       <li data-go="gym:food"><span>Calories</span><span class="grow">${Math.round(tot.kcal)} / ${settings.kcal} kcal · ${Math.round(tot.protein)} g protein</span><span class="muted">›</span></li>
-      <li data-go="gym:water"><span>Water</span><span class="grow">${(wr.ml / 1000).toFixed(2)} / ${(settings.water / 1000).toFixed(1)} L</span><span class="muted">›</span></li>
+      <li data-go="gym:water"><span>Water</span><span class="grow">${(wr.ml / 1000).toFixed(2)} / ${(settings.water / 1000).toFixed(1)} L
+        <span class="mini-bar"><i style="width:${pct(wr.ml, settings.water)}%"></i></span></span>
+        <button class="btn water sm" data-act="water" data-ml="${settings.glass}" aria-label="Add ${settings.glass} ml water">+${settings.glass}</button></li>
       <li><span>Reminders</span><span class="grow">${rems.length ? `${doneN} of ${rems.length} done` : '<span class="muted">None</span>'}</span></li>
-      <li><span>Rating</span><span class="grow">${rate?.mood || rate?.productivity ? `Mood ${rate.mood ?? '–'}/10 · Productivity ${rate.productivity ?? '–'}/10` : '<span class="muted">Not rated</span>'}</span></li>
+      <li><span>Rating</span><span class="grow" id="glanceRating">${rate?.mood || rate?.productivity ? `Mood ${rate.mood ?? '–'}/10 · Productivity ${rate.productivity ?? '–'}/10` : '<span class="muted">Not rated</span>'}</span></li>
     </ul>
   </section>
 
   <form class="card" data-form="rate">
     <h2>RATE YOUR DAY</h2>
+    <p class="small muted" style="margin:-4px 0 10px">Tap a number and it saves instantly.</p>
     <div class="f">Mood</div>${pills('mood', rate?.mood, 10, 'mood')}
     <div class="f" style="margin-top:12px">Productivity</div>${pills('productivity', rate?.productivity, 10, 'prod')}
     <label class="f" style="margin-top:12px">Summary of the day
@@ -697,6 +832,14 @@ async function viewSettings() {
 }
 
 /* ---------- Actions ---------- */
+// Delete a record, then offer "Undo" (puts the exact record back, same id)
+async function delWithUndo(storeName, key, msg) {
+  const rec = await db.get(storeName, key);
+  if (!rec) return;
+  await db.del(storeName, key);
+  toast(msg, false, () => db.put(storeName, rec));
+}
+
 async function addWater(delta) {
   const r = await waterRec(state.date);
   r.log ||= [];
@@ -704,7 +847,7 @@ async function addWater(delta) {
   r.log.push({ t: Date.now(), ml: delta });
   r.ml = before + delta;
   await db.put('water', r);
-  if (r.ml >= settings.water && before < settings.water) toast('Water target reached 💧', true);
+  if (r.ml >= settings.water && before < settings.water) { toast('Water target reached 💧', true); celebrate(['💧', '●', '✦']); }
   else toast(`+${delta} ml`);
 }
 
@@ -722,8 +865,8 @@ async function addSets(exercise, w, r, n) {
   const day = (await db.get('days', state.date)) || { date: state.date };
   if (!day.status) await db.put('days', { ...day, status: 'train' });
 
-  if (prior && (w > prior.weight || (w === prior.weight && r > prior.reps))) toast(`New PR on ${exercise}! 🏆 ${w} ${settings.unit} × ${r}`, true);
-  else if (prior && e1rm(w, r) > prior.e1rm + 0.01) toast(`New est. 1RM on ${exercise} 🏆`, true);
+  if (prior && (w > prior.weight || (w === prior.weight && r > prior.reps))) { toast(`New PR on ${exercise}! 🏆 ${w} ${settings.unit} × ${r}`, true); celebrate(['🏆', '★', '✦']); }
+  else if (prior && e1rm(w, r) > prior.e1rm + 0.01) { toast(`New est. 1RM on ${exercise} 🏆`, true); celebrate(); }
   else toast('Set added');
 
   Object.assign(state, { lastExercise: exercise, lastW: w, lastR: r });
@@ -809,22 +952,67 @@ document.addEventListener('click', async (e) => {
     return render();
   }
   const goEl = e.target.closest('[data-go]');
-  if (goEl) { const [s, t] = goEl.dataset.go.split(':'); go(s, t); return render(); }
-
   const el = e.target.closest('[data-act]');
+  // a button inside a tappable row (e.g. "+250" in the day log) wins over the row itself
+  if (goEl && !(el && goEl.contains(el))) { const [s, t] = goEl.dataset.go.split(':'); go(s, t); return render(); }
+
   if (!el) return;
   const d = el.dataset;
   switch (d.act) {
+    case 'undo': {
+      const fn = state.undo;
+      state.undo = null;
+      $('#toast').className = '';
+      if (fn) { await fn(); toast('Restored'); }
+      break;
+    }
+    case 'step': {
+      const input = el.closest('form').querySelector(`[name="${d.f}"]`);
+      const min = d.f === 'w' ? 0 : 1;
+      input.value = String(Math.max(min, round1(num(input.value) + num(d.d))));
+      if (d.f === 'n') input.value = String(Math.min(20, num(input.value)));
+      return;
+    }
+    case 'quoteNext': state.quoteOffset = (state.quoteOffset || 0) + 1; break;
+    case 'quoteToday': state.quoteOffset = 0; break;
+    case 'quoteFav': {
+      const q = quoteFor(state.date, state.quoteOffset);
+      const favs = settings.favQuotes || [];
+      const has = favs.some((f) => f.q === q.q);
+      await saveSetting('favQuotes', has ? favs.filter((f) => f.q !== q.q) : [...favs, q]);
+      toast(has ? 'Removed from saved quotes' : 'Quote saved ♥');
+      break;
+    }
+    case 'quoteUnfav': {
+      const favs = [...(settings.favQuotes || [])];
+      const [gone] = favs.splice(Number(d.i), 1);
+      await saveSetting('favQuotes', favs);
+      state.favOpen = true;
+      toast('Quote removed', false, async () => saveSetting('favQuotes', [...(settings.favQuotes || []), gone]));
+      break;
+    }
+    case 'quoteShare': {
+      const q = quoteFor(state.date, state.quoteOffset);
+      const text = `“${q.q}” — ${q.a}`;
+      try {
+        if (navigator.share) { await navigator.share({ text }); return; }
+        await navigator.clipboard.writeText(text);
+        toast('Quote copied');
+      } catch (err) { if (err.name !== 'AbortError') toast('Could not share'); }
+      return;
+    }
     case 'settings': state.settings = true; window.scrollTo(0, 0); break;
-    case 'prevDay': state.date = addDays(state.date, -1); break;
-    case 'nextDay': if (state.date < todayISO()) state.date = addDays(state.date, 1); break;
+    case 'prevDay': state.date = addDays(state.date, -1); state.slide = 'from-left'; break;
+    case 'nextDay': if (state.date < todayISO()) { state.date = addDays(state.date, 1); state.slide = 'from-right'; } break;
     case 'goToday': state.date = todayISO(); break;
     case 'water': await addWater(num(d.ml)); break;
     case 'waterDel': {
       const r = await waterRec(state.date);
+      const before = structuredClone(r);
       const [gone] = r.log.splice(Number(d.i), 1);
       r.ml = Math.max(0, r.ml - (gone?.ml || 0));
       await db.put('water', r);
+      toast(`Removed ${gone?.ml || 0} ml`, false, () => db.put('water', before));
       break;
     }
     case 'dayStatus': {
@@ -835,8 +1023,10 @@ document.addEventListener('click', async (e) => {
     case 'refill': Object.assign(state, { lastExercise: d.ex, lastW: d.w, lastR: d.r }); await render(); $('[name=w]')?.focus(); return;
     case 'delSet': {
       const rec = await db.get('workouts', Number(d.id));
+      const before = structuredClone(rec);
       rec.sets.splice(Number(d.i), 1);
       rec.sets.length ? await db.put('workouts', rec) : await db.del('workouts', rec.id);
+      toast('Set deleted', false, () => db.put('workouts', before));
       break;
     }
     case 'addFood': {
@@ -845,9 +1035,9 @@ document.addEventListener('click', async (e) => {
       toast(`Added ${f.name}`);
       break;
     }
-    case 'delMeal': await db.del('meals', Number(d.id)); break;
-    case 'delFood': await db.del('foods', Number(d.id)); break;
-    case 'delSleep': if (!confirm('Delete this sleep entry?')) return; await db.del('sleep', state.date); break;
+    case 'delMeal': await delWithUndo('meals', Number(d.id), 'Food removed'); break;
+    case 'delFood': await delWithUndo('foods', Number(d.id), 'Removed from My Foods'); break;
+    case 'delSleep': await delWithUndo('sleep', state.date, 'Sleep entry deleted'); break;
     case 'prOpen': state.prExercise = d.ex; window.scrollTo(0, 0); break;
     case 'prBack': state.prExercise = null; break;
     case 'prevMonth': case 'nextMonth': {
@@ -858,8 +1048,8 @@ document.addEventListener('click', async (e) => {
     }
     case 'openGymDay': state.date = d.d; go('gym', 'progress'); break;
     case 'openDaily': state.date = d.d; go('daily', 'today'); break;
-    case 'delNote': if (!confirm('Delete this note?')) return; await db.del('notes', Number(d.id)); break;
-    case 'delReminder': if (!confirm('Delete this reminder?')) return; await db.del('reminders', Number(d.id)); break;
+    case 'delNote': await delWithUndo('notes', Number(d.id), 'Note deleted'); break;
+    case 'delReminder': await delWithUndo('reminders', Number(d.id), 'Reminder deleted'); break;
     case 'ics': return openICS(await db.get('reminders', Number(d.id)));
     case 'notifPerm':
       if (!('Notification' in window)) { toast('Add the app to your Home Screen first'); return; }
@@ -882,6 +1072,22 @@ document.addEventListener('change', async (e) => {
   const t = e.target;
   if (t.id === 'importFile' && t.files[0]) { await importData(t.files[0]); t.value = ''; return; }
   if (t.matches('[data-repeat]')) { const once = t.value === 'once'; const f = $('[data-once]'); f.hidden = !once; return; }
+  if (t.dataset.actChange === 'pickDate') {
+    if (t.value && t.value <= todayISO()) { state.slide = t.value < state.date ? 'from-left' : 'from-right'; state.date = t.value; render(); }
+    return;
+  }
+  // Mood / productivity save the moment you tap a number (summary still uses the Save button)
+  if (t.type === 'radio' && t.closest('form[data-form="rate"]')) {
+    const cur = (await db.get('daily', state.date)) || { date: state.date, mood: null, productivity: null, summary: '' };
+    cur[t.name] = Number(t.value);
+    cur.updatedAt = Date.now();
+    await db.put('daily', cur);
+    const g = $('#glanceRating');
+    if (g) g.textContent = `Mood ${cur.mood ?? '–'}/10 · Productivity ${cur.productivity ?? '–'}/10`;
+    toast(`${t.name === 'mood' ? 'Mood' : 'Productivity'} ${t.value}/10 saved`);
+    if (cur.mood >= 9 && cur.productivity >= 9) celebrate(['★', '✦', '●']);
+    return;
+  }
   if (t.dataset.actChange === 'remDone') {
     const r = await db.get('reminders', Number(t.dataset.id));
     const set = new Set(r.done || []);
@@ -984,6 +1190,25 @@ document.addEventListener('submit', async (e) => {
   }
   render();
 });
+
+// Swipe left / right on any screen with a date bar to change day
+let touch = null;
+document.addEventListener('touchstart', (e) => {
+  const t = e.target;
+  if (e.touches.length !== 1 || !$('#view .datebar') || t.closest('input, textarea, select, .pills, .chart, .chips, details')) { touch = null; return; }
+  touch = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
+}, { passive: true });
+document.addEventListener('touchend', (e) => {
+  if (!touch) return;
+  const dx = e.changedTouches[0].clientX - touch.x, dy = e.changedTouches[0].clientY - touch.y;
+  const quick = Date.now() - touch.t < 600;
+  touch = null;
+  if (!quick || Math.abs(dx) < 70 || Math.abs(dy) > Math.abs(dx) * 0.6) return;
+  if (dx > 0) { state.date = addDays(state.date, -1); state.slide = 'from-left'; }
+  else if (state.date < todayISO()) { state.date = addDays(state.date, 1); state.slide = 'from-right'; }
+  else return;
+  render();
+}, { passive: true });
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;

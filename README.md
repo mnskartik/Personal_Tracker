@@ -49,5 +49,5 @@ Backups from the first GymTrack version can also be imported.
 
 ## Updating the app later
 
-Change the files, then change `CACHE = 'daytrack-v2'` in `sw.js` to `v3`, `v4` and so on, and upload.
+Change the files, then change `CACHE = 'daytrack-v3'` in `sw.js` to `v4`, `v5` and so on, and upload.
 The app picks up the new version the next time you open it (sometimes it takes two launches).
