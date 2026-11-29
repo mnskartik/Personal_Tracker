@@ -18,16 +18,6 @@ A personal, offline tracker for iPhone with two sections, switched from the top 
 
 There's no server, no account and no dependencies. Everything is stored on your phone (IndexedDB).
 
-## Upload to GitHub Pages
-
-1. Create a public repo, e.g. `daytrack`.
-2. Click **uploading an existing file**. Drag in everything *inside* this folder (the files plus `icons/`), not the folder itself. Commit.
-3. Go to Settings → Pages → Deploy from a branch → `main` / root → Save.
-4. After a minute or two the app is live at `https://<username>.github.io/daytrack/`.
-
-**Already uploaded the first GymTrack version?** Upload these files into the same repo and replace the old ones.
-Your logged data stays, because it lives on the phone, not in the repo.
-Open the app twice to pick up the new version.
 
 ## Install on iPhone
 
